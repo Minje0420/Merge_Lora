@@ -12,6 +12,12 @@ and bootstraps time-limit truncations.
 The original five-joint BC text prompt is preserved; gripper state and previous
 action enter through a zero-initialized residual conditioner, so the initial
 policy is unchanged while PPO can learn the missing state information.
+Following the official DPPO actor split, the frozen BC action head handles the
+early reverse-diffusion transitions and a trainable copy (`actor_ft`) handles
+only the final `--ft-denoising-steps` transitions. The residual conditioner is
+also applied only to that trainable branch. Checkpoint format v6 stores both
+actors plus the conditioner; older checkpoints without this split cannot be
+resumed by the corrected trainer.
 The reward's current stage, navigation bin, and stable-placement dwell are
 visible to the policy and critic. The critic additionally receives
 training-only simulator geometry/contact measurements (asymmetric critic); the

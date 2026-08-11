@@ -1,7 +1,6 @@
 """Implementation shared by the canonical Phase 6 experiment entry points."""
 
 import argparse
-import copy
 import datetime as dt
 import json
 import os
@@ -23,7 +22,7 @@ MAIN_DIR = SKILL_DIR / "Main"
 if str(MAIN_DIR) not in sys.path:
     sys.path.insert(0, str(MAIN_DIR))
 
-from action_head import DiffusionActionHead  # noqa: E402
+from action_head import DPPOFineTuningPolicy, DiffusionActionHead  # noqa: E402
 from dppo_env import (  # noqa: E402
     CRITIC_CONTEXT_DIM,
     PolicyConditioner,
@@ -150,16 +149,24 @@ def atomic_torch_save(payload, path):
     os.replace(temporary, path)
 
 
-def save_weight_event(args, run_dir, action_head, payload, tag, global_copy):
-    """Save a recoverable trainer state and directly usable action-head weight."""
+def save_weight_event(args, run_dir, dppo_policy, payload, tag, global_copy):
+    """Save trainer state and the complete frozen-base/actor-ft policy."""
     stem = f"phase{args.phase}_exp{args.exp}_{tag}"
-    action_stem = f"action_head_Phase{args.phase}_Exp{args.exp}_{tag}"
+    policy_stem = f"dppo_policy_Phase{args.phase}_Exp{args.exp}_{tag}"
+    policy_bundle = {
+        "format_version": payload["format_version"],
+        "actor_structure": payload["actor_structure"],
+        "ft_denoising_steps": payload["ft_denoising_steps"],
+        "dppo_policy": dppo_policy.state_dict(),
+        "conditioner": payload["conditioner"],
+        "config": payload["config"],
+    }
     atomic_torch_save(payload, run_dir / "checkpoints" / f"{stem}.pt")
-    atomic_torch_save(action_head.state_dict(), run_dir / f"{action_stem}.pt")
+    atomic_torch_save(policy_bundle, run_dir / f"{policy_stem}.pt")
     if global_copy:
         global_dir = SKILL_DIR / "saved_weights"
         atomic_torch_save(payload, global_dir / f"{stem}.pt")
-        atomic_torch_save(action_head.state_dict(), global_dir / f"{action_stem}.pt")
+        atomic_torch_save(policy_bundle, global_dir / f"{policy_stem}.pt")
 
 
 def load_models(device):
@@ -250,7 +257,7 @@ def collect_rollouts(
     epoch,
     processor,
     vla_model,
-    action_head,
+    dppo_policy,
     conditioner,
     critic,
     q01,
@@ -259,7 +266,7 @@ def collect_rollouts(
 ):
     records = []
     episode_summaries = []
-    selected_steps = min(args.ft_denoising_steps, action_head.num_train_timesteps)
+    selected_steps = dppo_policy.ft_denoising_steps
 
     for rollout_index in range(args.rollouts):
         env_seed = args.seed + epoch * 100_000 + rollout_index
@@ -315,7 +322,8 @@ def collect_rollouts(
             critic_state = torch.cat([base_hidden, value_context], dim=-1)
             with torch.no_grad():
                 value = float(critic(critic_state).item())
-                sample = action_head.sample_with_chain(
+                sample = dppo_policy.sample_with_chain(
+                    base_hidden,
                     hidden,
                     deterministic=False,
                     min_sampling_std=args.min_sampling_std,
@@ -482,9 +490,8 @@ def update_critic(args, batch, critic, optimizer, device):
 def update_actor(
     args,
     batch,
-    action_head,
+    dppo_policy,
     conditioner,
-    bc_anchor,
     optimizer,
     device,
 ):
@@ -521,7 +528,7 @@ def update_actor(
                 denoising_steps - denoise_inds.to(torch.float32) - 1
             )
             advantage = advantage * discount.to(device)
-            new_log_prob = action_head.transition_log_prob(
+            new_log_prob = dppo_policy.transition_log_prob(
                 x_t,
                 x_prev,
                 timestep,
@@ -540,11 +547,11 @@ def update_actor(
             )
             policy_loss = torch.maximum(loss_unclipped, loss_clipped).mean()
 
-            current_mean, _ = action_head.reverse_transition_stats(
+            current_mean, _ = dppo_policy.reverse_transition_stats(
                 x_t, timestep, state, min_std=args.min_sampling_std
             )
             with torch.no_grad():
-                anchor_mean, _ = bc_anchor.reverse_transition_stats(
+                anchor_mean, _ = dppo_policy.actor.reverse_transition_stats(
                     x_t, timestep, base_state, min_std=args.min_sampling_std
                 )
             bc_loss = F.mse_loss(current_mean, anchor_mean)
@@ -552,7 +559,7 @@ def update_actor(
 
             optimizer.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(action_head.parameters(), 0.5)
+            torch.nn.utils.clip_grad_norm_(dppo_policy.actor_ft.parameters(), 0.5)
             torch.nn.utils.clip_grad_norm_(conditioner.parameters(), 0.5)
             optimizer.step()
 
@@ -587,7 +594,7 @@ def evaluate_policy(
     args,
     processor,
     vla_model,
-    action_head,
+    dppo_policy,
     conditioner,
     q01,
     q99,
@@ -596,7 +603,7 @@ def evaluate_policy(
     seed_offset,
 ):
     summaries = []
-    action_head.eval()
+    dppo_policy.eval()
     conditioner.eval()
     for episode_index in range(episodes):
         env_seed = seed_offset + episode_index
@@ -633,7 +640,8 @@ def evaluate_policy(
                 )
             ).unsqueeze(0).to(device)
             hidden = conditioner(base_hidden, context)
-            sample = action_head.sample_with_chain(
+            sample = dppo_policy.sample_with_chain(
+                base_hidden,
                 hidden,
                 deterministic=args.deterministic_eval,
                 min_sampling_std=args.min_sampling_std,
@@ -708,7 +716,7 @@ def evaluate_policy(
 def checkpoint_payload(
     args,
     epoch,
-    action_head,
+    dppo_policy,
     conditioner,
     critic,
     actor_optimizer,
@@ -717,9 +725,11 @@ def checkpoint_payload(
     run_dir,
 ):
     return {
-        "format_version": 5,
+        "format_version": 6,
         "epoch": epoch,
-        "action_head": action_head.state_dict(),
+        "actor_structure": DPPOFineTuningPolicy.STRUCTURE_NAME,
+        "ft_denoising_steps": dppo_policy.ft_denoising_steps,
+        "dppo_policy": dppo_policy.state_dict(),
         "conditioner": conditioner.state_dict(),
         "critic": critic.state_dict(),
         "actor_optimizer": actor_optimizer.state_dict(),
@@ -753,15 +763,16 @@ def main():
     q01 = np.asarray(stats["q01"], dtype=np.float32)
     q99 = np.asarray(stats["q99"], dtype=np.float32)
 
-    processor, vla_model, action_head = load_models(device)
+    processor, vla_model, base_action_head = load_models(device)
+    dppo_policy = DPPOFineTuningPolicy(
+        base_action_head,
+        ft_denoising_steps=args.ft_denoising_steps,
+    ).to(device)
     conditioner = PolicyConditioner().to(device=device, dtype=torch.float32)
-    bc_anchor = copy.deepcopy(action_head).eval()
-    for parameter in bc_anchor.parameters():
-        parameter.requires_grad = False
     critic = ValueNetwork().to(device=device, dtype=torch.float32)
     actor_optimizer = torch.optim.AdamW(
         [
-            {"params": action_head.parameters(), "lr": args.actor_lr},
+            {"params": dppo_policy.actor_ft.parameters(), "lr": args.actor_lr},
             {"params": conditioner.parameters(), "lr": args.conditioner_lr},
         ],
         weight_decay=1e-4,
@@ -773,6 +784,16 @@ def main():
     start_epoch = 0
     if args.resume:
         checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
+        if checkpoint.get("actor_structure") != DPPOFineTuningPolicy.STRUCTURE_NAME:
+            raise ValueError(
+                "Refusing to resume a pre-v6 checkpoint without a frozen-base/"
+                "actor-ft split. Start this canonical DPPO structure from BC."
+            )
+        if int(checkpoint.get("ft_denoising_steps", -1)) != args.ft_denoising_steps:
+            raise ValueError(
+                "Refusing to resume with a different number of fine-tuned "
+                "denoising steps."
+            )
         if checkpoint.get("reward_mode") != args.reward_mode:
             raise ValueError(
                 "Refusing to resume a checkpoint trained with a different "
@@ -783,7 +804,7 @@ def main():
                 "Refusing to resume a checkpoint with a different critic "
                 "observation schema. Start from the BC checkpoint."
             )
-        action_head.load_state_dict(checkpoint["action_head"])
+        dppo_policy.load_state_dict(checkpoint["dppo_policy"])
         conditioner.load_state_dict(checkpoint["conditioner"])
         critic.load_state_dict(checkpoint["critic"])
         actor_optimizer.load_state_dict(checkpoint["actor_optimizer"])
@@ -811,7 +832,7 @@ def main():
             args,
             processor,
             vla_model,
-            action_head,
+            dppo_policy,
             conditioner,
             q01,
             q99,
@@ -837,7 +858,7 @@ def main():
                 args.bc_coef = 0.0
 
         print(f"\n--- Epoch {epoch + 1}/{args.epochs} ---")
-        action_head.eval()
+        dppo_policy.eval()
         conditioner.eval()
         critic.eval()
         records, episode_summaries = collect_rollouts(
@@ -845,7 +866,7 @@ def main():
             epoch,
             processor,
             vla_model,
-            action_head,
+            dppo_policy,
             conditioner,
             critic,
             q01,
@@ -857,14 +878,13 @@ def main():
         critic_loss = update_critic(
             args, batch, critic, critic_optimizer, device
         )
-        action_head.train()
+        dppo_policy.train()
         conditioner.train()
         actor_metrics = update_actor(
             args,
             batch,
-            action_head,
+            dppo_policy,
             conditioner,
-            bc_anchor,
             actor_optimizer,
             device,
         )
@@ -927,7 +947,7 @@ def main():
         payload = checkpoint_payload(
             args,
             epoch,
-            action_head,
+            dppo_policy,
             conditioner,
             critic,
             actor_optimizer,
@@ -939,7 +959,7 @@ def main():
         if train_metrics["train_average_reward"] > best_peak_reward:
             best_peak_reward = train_metrics["train_average_reward"]
             save_weight_event(
-                args, run_dir, action_head, payload, "best", global_copy=True
+                args, run_dir, dppo_policy, payload, "best", global_copy=True
             )
             print(f"[checkpoint] peak reward={best_peak_reward:.3f}: best saved")
 
@@ -949,7 +969,7 @@ def main():
                 args,
                 processor,
                 vla_model,
-                action_head,
+                dppo_policy,
                 conditioner,
                 q01,
                 q99,
@@ -975,7 +995,7 @@ def main():
         payload = checkpoint_payload(
             args,
             epoch,
-            action_head,
+            dppo_policy,
             conditioner,
             critic,
             actor_optimizer,
@@ -989,7 +1009,7 @@ def main():
             save_weight_event(
                 args,
                 run_dir,
-                action_head,
+                dppo_policy,
                 payload,
                 f"ep{epoch + 1}",
                 global_copy=False,
@@ -1001,7 +1021,7 @@ def main():
             save_weight_event(
                 args,
                 run_dir,
-                action_head,
+                dppo_policy,
                 payload,
                 "early_success",
                 global_copy=True,
@@ -1019,7 +1039,7 @@ def main():
         final_payload = checkpoint_payload(
             args,
             last_epoch,
-            action_head,
+            dppo_policy,
             conditioner,
             critic,
             actor_optimizer,
@@ -1028,7 +1048,7 @@ def main():
             run_dir,
         )
         save_weight_event(
-            args, run_dir, action_head, final_payload, "final", global_copy=True
+            args, run_dir, dppo_policy, final_payload, "final", global_copy=True
         )
     if wandb_run is not None:
         wandb_run.finish()

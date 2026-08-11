@@ -1,7 +1,9 @@
-import torch
-import torch.nn as nn
+import copy
 import math
 from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
 
 
 @dataclass
@@ -332,3 +334,153 @@ class DiffusionActionHead(nn.Module):
             action = mean + sigma_t * noise
             
         return action
+
+
+class DPPOFineTuningPolicy(nn.Module):
+    """Official-style DPPO actor split for partial denoising fine-tuning.
+
+    ``actor`` is the frozen BC policy used for the early reverse-diffusion
+    transitions. ``actor_ft`` starts as an exact copy and is used only for the
+    final ``ft_denoising_steps`` transitions, where PPO log probabilities are
+    optimized. Keeping the early actor frozen is required because those
+    transitions are omitted from the PPO likelihood ratio.
+    """
+
+    STRUCTURE_NAME = "frozen_base_last_k"
+
+    def __init__(self, actor, ft_denoising_steps):
+        super().__init__()
+        if not isinstance(actor, DiffusionActionHead):
+            raise TypeError("actor must be a DiffusionActionHead")
+        if not 1 <= int(ft_denoising_steps) <= actor.num_train_timesteps:
+            raise ValueError(
+                "ft_denoising_steps must be between 1 and num_train_timesteps"
+            )
+
+        self.actor = actor
+        self.actor_ft = copy.deepcopy(actor)
+        self.ft_denoising_steps = int(ft_denoising_steps)
+
+        self.actor.eval()
+        for parameter in self.actor.parameters():
+            parameter.requires_grad = False
+        for parameter in self.actor_ft.parameters():
+            parameter.requires_grad = True
+
+    @property
+    def action_dim(self):
+        return self.actor.action_dim
+
+    @property
+    def num_train_timesteps(self):
+        return self.actor.num_train_timesteps
+
+    def train(self, mode=True):
+        """Train only the fine-tuned branch; the BC actor always stays in eval."""
+        super().train(mode)
+        self.actor.eval()
+        self.actor_ft.train(mode)
+        return self
+
+    def reverse_transition_stats(self, *args, **kwargs):
+        """Return transition statistics from the trainable final-step actor."""
+        return self.actor_ft.reverse_transition_stats(*args, **kwargs)
+
+    def transition_log_prob(self, *args, **kwargs):
+        """Evaluate PPO likelihoods only under the trainable final-step actor."""
+        return self.actor_ft.transition_log_prob(*args, **kwargs)
+
+    @torch.no_grad()
+    def sample_with_chain(
+        self,
+        base_vla_hidden,
+        ft_vla_hidden,
+        deterministic=False,
+        min_sampling_std=0.05,
+        initial_noise=None,
+        generator=None,
+    ):
+        """Sample with frozen early steps and fine-tuned final steps.
+
+        For DDPM timesteps ``T-1, ..., 0``, the frozen BC actor handles
+        ``t >= ft_denoising_steps`` and ``actor_ft`` handles
+        ``t < ft_denoising_steps``. The returned chain keeps the same ordering
+        and likelihood convention as :meth:`DiffusionActionHead.sample_with_chain`.
+        """
+        if base_vla_hidden.shape != ft_vla_hidden.shape:
+            raise ValueError("base and fine-tuned VLA hidden states must match")
+
+        ft_was_training = self.actor_ft.training
+        self.actor.eval()
+        self.actor_ft.eval()
+        base_vla_hidden = base_vla_hidden.to(torch.float32)
+        ft_vla_hidden = ft_vla_hidden.to(torch.float32)
+        batch_size = base_vla_hidden.shape[0]
+        device = base_vla_hidden.device
+
+        if initial_noise is not None:
+            x_t = initial_noise.to(device=device, dtype=torch.float32)
+            expected_shape = (batch_size, self.action_dim)
+            if tuple(x_t.shape) != expected_shape:
+                raise ValueError(
+                    f"initial_noise must have shape {expected_shape}, got {tuple(x_t.shape)}"
+                )
+        elif deterministic:
+            x_t = torch.zeros(
+                (batch_size, self.action_dim),
+                device=device,
+                dtype=torch.float32,
+            )
+        else:
+            x_t = torch.randn(
+                (batch_size, self.action_dim),
+                device=device,
+                dtype=torch.float32,
+                generator=generator,
+            )
+
+        chain = [x_t]
+        log_probs = []
+        ordered_timesteps = list(reversed(range(self.num_train_timesteps)))
+        for t in ordered_timesteps:
+            t_batch = torch.full(
+                (batch_size,), t, device=device, dtype=torch.long
+            )
+            if t < self.ft_denoising_steps:
+                active_actor = self.actor_ft
+                active_hidden = ft_vla_hidden
+            else:
+                active_actor = self.actor
+                active_hidden = base_vla_hidden
+            mean, std = active_actor.reverse_transition_stats(
+                x_t,
+                t_batch,
+                active_hidden,
+                min_std=min_sampling_std,
+            )
+            if deterministic:
+                x_prev = mean
+            else:
+                transition_noise = torch.randn(
+                    mean.shape,
+                    device=mean.device,
+                    dtype=mean.dtype,
+                    generator=generator,
+                )
+                x_prev = mean + std * transition_noise
+            log_probs.append(
+                active_actor.gaussian_transition_log_prob(x_prev, mean, std)
+            )
+            chain.append(x_prev)
+            x_t = x_prev
+
+        if ft_was_training:
+            self.actor_ft.train()
+        return DiffusionChainSample(
+            action=x_t,
+            chain=torch.stack(chain, dim=1),
+            timesteps=torch.tensor(
+                ordered_timesteps, device=device, dtype=torch.long
+            ),
+            log_probs=torch.stack(log_probs, dim=1),
+        )

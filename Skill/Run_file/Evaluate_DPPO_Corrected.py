@@ -16,6 +16,7 @@ if str(TRAIN_DIR) not in sys.path:
     sys.path.insert(0, str(TRAIN_DIR))
 
 from Train_DPPO_Corrected import evaluate_policy, load_models  # noqa: E402
+from action_head import DPPOFineTuningPolicy  # noqa: E402
 from dppo_env import PolicyConditioner  # noqa: E402
 
 
@@ -40,6 +41,7 @@ def main():
     config.setdefault("gamma", 0.99)
     config.setdefault("required_dwell", 10)
     config.setdefault("min_sampling_std", 0.05)
+    config.setdefault("ft_denoising_steps", 10)
     config.setdefault("enhanced_text_prompt", False)
     config.setdefault("deterministic_eval", False)
     args = SimpleNamespace(**config)
@@ -49,15 +51,27 @@ def main():
     q01 = np.asarray(stats["q01"], dtype=np.float32)
     q99 = np.asarray(stats["q99"], dtype=np.float32)
 
-    processor, vla_model, action_head = load_models(device)
-    action_head.load_state_dict(checkpoint["action_head"])
+    if checkpoint.get("actor_structure") != DPPOFineTuningPolicy.STRUCTURE_NAME:
+        raise ValueError(
+            "This evaluator requires a v6 frozen-base/actor-ft DPPO checkpoint."
+        )
+    checkpoint_ft_steps = int(checkpoint["ft_denoising_steps"])
+    if checkpoint_ft_steps != int(config["ft_denoising_steps"]):
+        raise ValueError("Checkpoint and config disagree on ft_denoising_steps")
+
+    processor, vla_model, base_action_head = load_models(device)
+    dppo_policy = DPPOFineTuningPolicy(
+        base_action_head,
+        ft_denoising_steps=checkpoint_ft_steps,
+    ).to(device)
+    dppo_policy.load_state_dict(checkpoint["dppo_policy"])
     conditioner = PolicyConditioner().to(device=device, dtype=torch.float32)
     conditioner.load_state_dict(checkpoint["conditioner"])
     result = evaluate_policy(
         args,
         processor,
         vla_model,
-        action_head,
+        dppo_policy,
         conditioner,
         q01,
         q99,
