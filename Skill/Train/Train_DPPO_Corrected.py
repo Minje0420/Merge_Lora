@@ -333,10 +333,12 @@ def collect_rollouts(
                     randn_clip_value=args.randn_clip_value,
                 )
 
-            action_norm_raw = sample.action[0]
+            action_norm_raw = sample.unclipped_action[0]
             saturated_values += int((action_norm_raw.abs() > 1.0).sum().item())
             total_values += action_norm_raw.numel()
-            action_norm = torch.clamp(action_norm_raw, -1.0, 1.0)
+            # The sampler clips x_0 before storing it in the PPO chain, so this
+            # is exactly the action whose likelihood is optimized.
+            action_norm = sample.action[0]
             action = (
                 ((action_norm.cpu().numpy() + 1.0) / 2.0) * (q99 - q01)
                 + q01
@@ -658,7 +660,9 @@ def evaluate_policy(
                 randn_clip_value=args.randn_clip_value,
                 generator=generator,
             )
-            action_norm = torch.clamp(sample.action[0], -1.0, 1.0)
+            # Final-action clipping already happened inside the sampler before
+            # x_0 was appended to the diffusion chain.
+            action_norm = sample.action[0]
             action = (
                 ((action_norm.cpu().numpy() + 1.0) / 2.0) * (q99 - q01)
                 + q01

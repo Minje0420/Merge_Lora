@@ -11,6 +11,7 @@ class DiffusionChainSample:
     """A sampled action together with the exact reverse-diffusion trajectory."""
 
     action: torch.Tensor
+    unclipped_action: torch.Tensor
     chain: torch.Tensor
     timesteps: torch.Tensor
     log_probs: torch.Tensor
@@ -54,6 +55,7 @@ class DiffusionActionHead(nn.Module):
     EXPLORATION_MODE = "exploration"
     DDPM_EVAL_MODE = "ddpm_eval"
     NATIVE_DDPM_MIN_STD = 1e-3
+    FINAL_ACTION_CLIP_VALUE = 1.0
 
     def __init__(self, input_dim=4096, action_dim=6, hidden_dim=256, num_layers=4, num_train_timesteps=100):
         super().__init__()
@@ -267,6 +269,7 @@ class DiffusionActionHead(nn.Module):
         min_sampling_std=0.05,
         min_logprob_std=None,
         randn_clip_value=3.0,
+        final_action_clip_value=FINAL_ACTION_CLIP_VALUE,
         initial_noise=None,
         generator=None,
     ):
@@ -285,6 +288,11 @@ class DiffusionActionHead(nn.Module):
             min_logprob_std = min_sampling_std
         if float(min_logprob_std) <= 0.0:
             raise ValueError("min_logprob_std must be positive")
+        if (
+            final_action_clip_value is not None
+            and float(final_action_clip_value) <= 0.0
+        ):
+            raise ValueError("final_action_clip_value must be positive or None")
 
         if initial_noise is not None:
             x_t = initial_noise.to(device=device, dtype=torch.float32)
@@ -298,6 +306,7 @@ class DiffusionActionHead(nn.Module):
 
         chain = [x_t]
         log_probs = []
+        unclipped_action = None
         ordered_timesteps = list(reversed(range(self.num_train_timesteps)))
         for t in ordered_timesteps:
             t_batch = torch.full(
@@ -321,6 +330,14 @@ class DiffusionActionHead(nn.Module):
                 randn_clip_value,
             )
             x_prev = mean + sampling_std * transition_noise
+            if t == 0:
+                unclipped_action = x_prev
+                if final_action_clip_value is not None:
+                    x_prev = torch.clamp(
+                        x_prev,
+                        -float(final_action_clip_value),
+                        float(final_action_clip_value),
+                    )
             logprob_std = torch.clamp(native_std, min=float(min_logprob_std))
             log_probs.append(
                 self.gaussian_transition_log_prob(x_prev, mean, logprob_std)
@@ -332,6 +349,7 @@ class DiffusionActionHead(nn.Module):
             self.train()
         return DiffusionChainSample(
             action=x_t,
+            unclipped_action=unclipped_action,
             chain=torch.stack(chain, dim=1),
             timesteps=torch.tensor(
                 ordered_timesteps, device=device, dtype=torch.long
@@ -412,6 +430,7 @@ class DPPOFineTuningPolicy(nn.Module):
         min_sampling_std=0.05,
         min_logprob_std=None,
         randn_clip_value=3.0,
+        final_action_clip_value=DiffusionActionHead.FINAL_ACTION_CLIP_VALUE,
         initial_noise=None,
         generator=None,
     ):
@@ -437,6 +456,11 @@ class DPPOFineTuningPolicy(nn.Module):
             min_logprob_std = min_sampling_std
         if float(min_logprob_std) <= 0.0:
             raise ValueError("min_logprob_std must be positive")
+        if (
+            final_action_clip_value is not None
+            and float(final_action_clip_value) <= 0.0
+        ):
+            raise ValueError("final_action_clip_value must be positive or None")
 
         if initial_noise is not None:
             x_t = initial_noise.to(device=device, dtype=torch.float32)
@@ -455,6 +479,7 @@ class DPPOFineTuningPolicy(nn.Module):
 
         chain = [x_t]
         log_probs = []
+        unclipped_action = None
         ordered_timesteps = list(reversed(range(self.num_train_timesteps)))
         for t in ordered_timesteps:
             t_batch = torch.full(
@@ -484,6 +509,14 @@ class DPPOFineTuningPolicy(nn.Module):
                 randn_clip_value,
             )
             x_prev = mean + sampling_std * transition_noise
+            if t == 0:
+                unclipped_action = x_prev
+                if final_action_clip_value is not None:
+                    x_prev = torch.clamp(
+                        x_prev,
+                        -float(final_action_clip_value),
+                        float(final_action_clip_value),
+                    )
             logprob_std = torch.clamp(native_std, min=float(min_logprob_std))
             log_probs.append(
                 active_actor.gaussian_transition_log_prob(x_prev, mean, logprob_std)
@@ -495,6 +528,7 @@ class DPPOFineTuningPolicy(nn.Module):
             self.actor_ft.train()
         return DiffusionChainSample(
             action=x_t,
+            unclipped_action=unclipped_action,
             chain=torch.stack(chain, dim=1),
             timesteps=torch.tensor(
                 ordered_timesteps, device=device, dtype=torch.long

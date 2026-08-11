@@ -55,6 +55,10 @@ any pre-existing GPU process.
 Training uses separate floors for action exploration (`--min-sampling-std`,
 default 0.05) and PPO likelihood evaluation (`--min-logprob-std`, default
 0.10), with reverse-process Gaussian noise clipped at 3 standard deviations.
+The final normalized action is clipped to `[-1, 1]` inside the last denoising
+transition before it is stored in the PPO chain. Therefore the action sent to
+the environment is exactly the action used for the old/new likelihood ratio;
+the unclipped value is retained only for saturation diagnostics.
 Evaluation uses the native DDPM schedule by default: random initial noise,
 native posterior noise for `t>0`, and zero transition noise at `t=0`. Add
 `--eval-with-exploration` only to reproduce the elevated training-noise
