@@ -1,0 +1,35 @@
+.env
+.env.*
+!.env.example
+
+# Python caches and local environments
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Training outputs and experiment tracking
+**/saved_weights/
+**/wandb/
+**/runs/
+**/logs/
+backups/
+*.log
+
+# Generated simulator captures
+**/*_image/
+*.mp4
+
+# Model and optimizer artifacts belong in external storage, not source Git
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Editor and operating-system metadata
+.idea/
+.vscode/
+.DS_Store

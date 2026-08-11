@@ -1,0 +1,83 @@
+"""Fixed-seed evaluation for corrected DPPO checkpoints."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+
+SKILL_DIR = Path(__file__).resolve().parents[1]
+TRAIN_DIR = SKILL_DIR / "Train"
+if str(TRAIN_DIR) not in sys.path:
+    sys.path.insert(0, str(TRAIN_DIR))
+
+from Train_DPPO_Corrected import evaluate_policy, load_models  # noqa: E402
+from dppo_env import PolicyConditioner  # noqa: E402
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("--episodes", type=int, default=100)
+    parser.add_argument("--seed-offset", type=int, default=3_000_000)
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--max-steps", type=int)
+    return parser.parse_args()
+
+
+def main():
+    cli = parse_args()
+    device = torch.device(cli.device if torch.cuda.is_available() else "cpu")
+    checkpoint = torch.load(cli.checkpoint, map_location=device, weights_only=False)
+    config = dict(checkpoint.get("config", {}))
+    if cli.max_steps is not None:
+        config["max_steps"] = cli.max_steps
+    config.setdefault("max_steps", 150)
+    config.setdefault("gamma", 0.99)
+    config.setdefault("required_dwell", 10)
+    config.setdefault("min_sampling_std", 0.05)
+    config.setdefault("enhanced_text_prompt", False)
+    config.setdefault("deterministic_eval", False)
+    args = SimpleNamespace(**config)
+
+    with (SKILL_DIR / "dataset_stats.json").open("r", encoding="utf-8") as handle:
+        stats = json.load(handle)
+    q01 = np.asarray(stats["q01"], dtype=np.float32)
+    q99 = np.asarray(stats["q99"], dtype=np.float32)
+
+    processor, vla_model, action_head = load_models(device)
+    action_head.load_state_dict(checkpoint["action_head"])
+    conditioner = PolicyConditioner().to(device=device, dtype=torch.float32)
+    conditioner.load_state_dict(checkpoint["conditioner"])
+    result = evaluate_policy(
+        args,
+        processor,
+        vla_model,
+        action_head,
+        conditioner,
+        q01,
+        q99,
+        device,
+        episodes=cli.episodes,
+        seed_offset=cli.seed_offset,
+    )
+    result["checkpoint"] = str(cli.checkpoint.resolve())
+    result["seed_offset"] = cli.seed_offset
+    output_dir = cli.checkpoint.resolve().parent.parent / "evaluations"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / (
+        f"manual_seed{cli.seed_offset}_n{cli.episodes}.json"
+    )
+    temporary = output_path.with_suffix(".json.tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump(result, handle, ensure_ascii=False, indent=2)
+    temporary.replace(output_path)
+    print(f"[saved] {output_path}")
+
+
+if __name__ == "__main__":
+    main()
