@@ -76,6 +76,8 @@ def parse_args():
     parser.add_argument("--ft-denoising-steps", type=int, default=10)
     parser.add_argument("--gamma-denoising", type=float, default=0.99)
     parser.add_argument("--min-sampling-std", type=float, default=0.05)
+    parser.add_argument("--min-logprob-std", type=float, default=0.10)
+    parser.add_argument("--randn-clip-value", type=float, default=3.0)
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument("--eval-episodes", type=int, default=32)
     # [연금 조건 폐지] 정지(stable) 조건이 이미 바운스를 증명하므로, 1스텝만 만족해도 즉시 성공 인정
@@ -91,11 +93,11 @@ def parse_args():
     parser.add_argument("--no-wandb", dest="wandb", action="store_false")
     parser.add_argument("--skip-initial-eval", action="store_true")
     parser.add_argument(
-        "--deterministic-eval",
+        "--eval-with-exploration",
         action="store_true",
         help=(
-            "Use posterior means from zero noise. By default evaluation is "
-            "stochastic but exactly reproducible from each episode seed."
+            "Ablation only: evaluate with the elevated training exploration "
+            "floor. By default evaluation uses the native DDPM noise schedule."
         ),
     )
     parser.add_argument(
@@ -325,8 +327,10 @@ def collect_rollouts(
                 sample = dppo_policy.sample_with_chain(
                     base_hidden,
                     hidden,
-                    deterministic=False,
+                    sampling_mode=DiffusionActionHead.EXPLORATION_MODE,
                     min_sampling_std=args.min_sampling_std,
+                    min_logprob_std=args.min_logprob_std,
+                    randn_clip_value=args.randn_clip_value,
                 )
 
             action_norm_raw = sample.action[0]
@@ -533,7 +537,7 @@ def update_actor(
                 x_prev,
                 timestep,
                 state,
-                min_std=args.min_sampling_std,
+                min_std=args.min_logprob_std,
             )
             log_ratio = new_log_prob - old_log_prob
             ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
@@ -548,11 +552,11 @@ def update_actor(
             policy_loss = torch.maximum(loss_unclipped, loss_clipped).mean()
 
             current_mean, _ = dppo_policy.reverse_transition_stats(
-                x_t, timestep, state, min_std=args.min_sampling_std
+                x_t, timestep, state, min_std=args.min_logprob_std
             )
             with torch.no_grad():
                 anchor_mean, _ = dppo_policy.actor.reverse_transition_stats(
-                    x_t, timestep, base_state, min_std=args.min_sampling_std
+                    x_t, timestep, base_state, min_std=args.min_logprob_std
                 )
             bc_loss = F.mse_loss(current_mean, anchor_mean)
             loss = policy_loss + args.bc_coef * bc_loss
@@ -605,6 +609,11 @@ def evaluate_policy(
     summaries = []
     dppo_policy.eval()
     conditioner.eval()
+    sampling_mode = (
+        DiffusionActionHead.EXPLORATION_MODE
+        if args.eval_with_exploration
+        else DiffusionActionHead.DDPM_EVAL_MODE
+    )
     for episode_index in range(episodes):
         env_seed = seed_offset + episode_index
         generator = torch.Generator(device=device)
@@ -643,8 +652,10 @@ def evaluate_policy(
             sample = dppo_policy.sample_with_chain(
                 base_hidden,
                 hidden,
-                deterministic=args.deterministic_eval,
+                sampling_mode=sampling_mode,
                 min_sampling_std=args.min_sampling_std,
+                min_logprob_std=args.min_logprob_std,
+                randn_clip_value=args.randn_clip_value,
                 generator=generator,
             )
             action_norm = torch.clamp(sample.action[0], -1.0, 1.0)
@@ -687,6 +698,7 @@ def evaluate_policy(
 
     result = {
         "episodes": episodes,
+        "sampling_mode": sampling_mode,
         "successes": sum(item["success"] for item in summaries),
         
         # WANDB Grouping: 'milestones/' prefix puts them on the same panel or group
@@ -704,7 +716,7 @@ def evaluate_policy(
         "details": summaries,
     }
     print(
-        f"[eval] success={result['successes']}/{episodes} "
+        f"[eval mode={sampling_mode}] success={result['successes']}/{episodes} "
         f"({result['milestones/6_success_rate']:.1%}) "
         f"grasp/lift/align/lower="
         f"{result['milestones/1_grasp_rate']:.1%}/{result['milestones/2_lift_rate']:.1%}/"
@@ -748,6 +760,12 @@ def main():
         raise ValueError("Phase 6 experiments use exactly 16 rollouts per epoch")
     if args.checkpoint_every != 5:
         raise ValueError("Phase 6 experiments checkpoint exactly every 5 epochs")
+    if args.min_sampling_std <= 0.0:
+        raise ValueError("--min-sampling-std must be positive")
+    if args.min_logprob_std <= 0.0:
+        raise ValueError("--min-logprob-std must be positive")
+    if args.randn_clip_value <= 0.0:
+        raise ValueError("--randn-clip-value must be positive")
     seed_everything(args.seed)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     run_dir, session_timestamp = make_run_dir(args)

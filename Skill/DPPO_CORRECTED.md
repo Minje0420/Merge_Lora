@@ -52,10 +52,15 @@ For the paired BC-anchor comparison, run
 session folders. The launcher records both PIDs; it does not signal or modify
 any pre-existing GPU process.
 
-Evaluation uses reproducibly seeded stochastic diffusion by default. Add
-`--deterministic-eval` only for a posterior-mean ablation. The 75% early-stop
-trigger is the storage convention; the 80% project target must still be
-judged with the separate 100-episode fixed-seed evaluation below.
+Training uses separate floors for action exploration (`--min-sampling-std`,
+default 0.05) and PPO likelihood evaluation (`--min-logprob-std`, default
+0.10), with reverse-process Gaussian noise clipped at 3 standard deviations.
+Evaluation uses the native DDPM schedule by default: random initial noise,
+native posterior noise for `t>0`, and zero transition noise at `t=0`. Add
+`--eval-with-exploration` only to reproduce the elevated training-noise
+ablation. The 75% early-stop trigger is the storage convention; the 80%
+project target must still be judged with the separate 100-episode fixed-seed
+evaluation below.
 
 ## Evaluate a checkpoint
 

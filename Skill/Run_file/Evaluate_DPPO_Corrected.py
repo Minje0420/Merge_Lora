@@ -27,6 +27,11 @@ def parse_args():
     parser.add_argument("--seed-offset", type=int, default=3_000_000)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--max-steps", type=int)
+    parser.add_argument(
+        "--eval-with-exploration",
+        action="store_true",
+        help="Evaluate with the elevated training exploration floor.",
+    )
     return parser.parse_args()
 
 
@@ -41,9 +46,11 @@ def main():
     config.setdefault("gamma", 0.99)
     config.setdefault("required_dwell", 10)
     config.setdefault("min_sampling_std", 0.05)
+    config.setdefault("min_logprob_std", 0.10)
+    config.setdefault("randn_clip_value", 3.0)
     config.setdefault("ft_denoising_steps", 10)
     config.setdefault("enhanced_text_prompt", False)
-    config.setdefault("deterministic_eval", False)
+    config["eval_with_exploration"] = cli.eval_with_exploration
     args = SimpleNamespace(**config)
 
     with (SKILL_DIR / "dataset_stats.json").open("r", encoding="utf-8") as handle:

@@ -51,6 +51,10 @@ class ResidualBlock(nn.Module):
         return x + h
 
 class DiffusionActionHead(nn.Module):
+    EXPLORATION_MODE = "exploration"
+    DDPM_EVAL_MODE = "ddpm_eval"
+    NATIVE_DDPM_MIN_STD = 1e-3
+
     def __init__(self, input_dim=4096, action_dim=6, hidden_dim=256, num_layers=4, num_train_timesteps=100):
         super().__init__()
         self.action_dim = action_dim
@@ -203,6 +207,42 @@ class DiffusionActionHead(nn.Module):
         )
         return log_prob.mean(dim=-1)
 
+    @classmethod
+    def sampling_std(cls, native_std, timesteps, sampling_mode, min_sampling_std):
+        """Select training-exploration or native-DDPM evaluation noise."""
+        if sampling_mode == cls.EXPLORATION_MODE:
+            if float(min_sampling_std) <= 0.0:
+                raise ValueError("min_sampling_std must be positive for exploration")
+            return torch.clamp(native_std, min=float(min_sampling_std))
+        if sampling_mode == cls.DDPM_EVAL_MODE:
+            eval_std = torch.clamp(native_std, min=cls.NATIVE_DDPM_MIN_STD)
+            return torch.where(
+                (timesteps > 0).view(-1, 1),
+                eval_std,
+                torch.zeros_like(eval_std),
+            )
+        raise ValueError(
+            f"Unknown sampling_mode={sampling_mode!r}; expected "
+            f"{cls.EXPLORATION_MODE!r} or {cls.DDPM_EVAL_MODE!r}"
+        )
+
+    @staticmethod
+    def clipped_transition_noise(reference, generator, randn_clip_value):
+        """Draw reverse-process noise with the truncation used by DPPO."""
+        if float(randn_clip_value) <= 0.0:
+            raise ValueError("randn_clip_value must be positive")
+        noise = torch.randn(
+            reference.shape,
+            device=reference.device,
+            dtype=reference.dtype,
+            generator=generator,
+        )
+        return torch.clamp(
+            noise,
+            -float(randn_clip_value),
+            float(randn_clip_value),
+        )
+
     def transition_log_prob(
         self,
         x_t,
@@ -223,8 +263,10 @@ class DiffusionActionHead(nn.Module):
     def sample_with_chain(
         self,
         vla_hidden,
-        deterministic=False,
+        sampling_mode=EXPLORATION_MODE,
         min_sampling_std=0.05,
+        min_logprob_std=None,
+        randn_clip_value=3.0,
         initial_noise=None,
         generator=None,
     ):
@@ -239,14 +281,13 @@ class DiffusionActionHead(nn.Module):
         batch_size = vla_hidden.shape[0]
         device = vla_hidden.device
 
+        if min_logprob_std is None:
+            min_logprob_std = min_sampling_std
+        if float(min_logprob_std) <= 0.0:
+            raise ValueError("min_logprob_std must be positive")
+
         if initial_noise is not None:
             x_t = initial_noise.to(device=device, dtype=torch.float32)
-        elif deterministic:
-            x_t = torch.zeros(
-                (batch_size, self.action_dim),
-                device=device,
-                dtype=torch.float32,
-            )
         else:
             x_t = torch.randn(
                 (batch_size, self.action_dim),
@@ -262,24 +303,27 @@ class DiffusionActionHead(nn.Module):
             t_batch = torch.full(
                 (batch_size,), t, device=device, dtype=torch.long
             )
-            mean, std = self.reverse_transition_stats(
+            mean, native_std = self.reverse_transition_stats(
                 x_t,
                 t_batch,
                 vla_hidden,
-                min_std=min_sampling_std,
+                min_std=0.0,
             )
-            if deterministic:
-                x_prev = mean
-            else:
-                transition_noise = torch.randn(
-                    mean.shape,
-                    device=mean.device,
-                    dtype=mean.dtype,
-                    generator=generator,
-                )
-                x_prev = mean + std * transition_noise
+            sampling_std = self.sampling_std(
+                native_std,
+                t_batch,
+                sampling_mode,
+                min_sampling_std,
+            )
+            transition_noise = self.clipped_transition_noise(
+                mean,
+                generator,
+                randn_clip_value,
+            )
+            x_prev = mean + sampling_std * transition_noise
+            logprob_std = torch.clamp(native_std, min=float(min_logprob_std))
             log_probs.append(
-                self.gaussian_transition_log_prob(x_prev, mean, std)
+                self.gaussian_transition_log_prob(x_prev, mean, logprob_std)
             )
             chain.append(x_prev)
             x_t = x_prev
@@ -297,43 +341,12 @@ class DiffusionActionHead(nn.Module):
 
     @torch.no_grad()
     def sample(self, vla_hidden):
-        self.eval()
-        device = vla_hidden.device
-        batch_size = vla_hidden.shape[0]
-        
-        # [BUG FIX] bfloat16 텐서로 100번 반복 샘플링 시 수치 불안정(NaN) 폭발 방지를 위해 float32 강제 변환
-        vla_hidden = vla_hidden.to(torch.float32)
-        
-        # [CRITICAL FIX] 가중치(checkpoint)에 저장된 bfloat16 버퍼(alpha_bar)가 1.0으로 깎여서 0으로 나누어지는 버그 방지
-        # 샘플링할 때마다 32비트 고정밀도로 스케줄러를 즉석에서 새로 계산하여 사용합니다.
-        beta = torch.linspace(0.0001, 0.02, self.num_train_timesteps, dtype=torch.float32, device=device)
-        alpha = 1.0 - beta
-        alpha_bar = torch.cumprod(alpha, dim=0)
-        
-        # 순수한 랜덤 노이즈 생성
-        action = torch.randn((batch_size, self.action_dim), device=device, dtype=torch.float32)
-        
-        # DDPM 역방향 샘플링 (100 -> 0)
-        for t in reversed(range(self.num_train_timesteps)):
-            t_tensor = torch.full((batch_size,), t, device=device, dtype=torch.long)
-            noise_pred = self.forward(action, t_tensor, vla_hidden)
-            
-            alpha_t = alpha[t]
-            alpha_bar_t = alpha_bar[t]
-            
-            if t > 0:
-                alpha_bar_t_prev = alpha_bar[t-1]
-                sigma_t = torch.sqrt((1 - alpha_bar_t_prev) / (1 - alpha_bar_t) * (1 - alpha_t))
-                noise = torch.randn_like(action)
-            else:
-                sigma_t = 0.0
-                noise = torch.zeros_like(action)
-                
-            # 노이즈를 덜어내는 수식
-            mean = (1 / torch.sqrt(alpha_t)) * (action - ((1 - alpha_t) / torch.sqrt(1 - alpha_bar_t)) * noise_pred)
-            action = mean + sigma_t * noise
-            
-        return action
+        return self.sample_with_chain(
+            vla_hidden,
+            sampling_mode=self.DDPM_EVAL_MODE,
+            min_logprob_std=0.1,
+            randn_clip_value=3.0,
+        ).action
 
 
 class DPPOFineTuningPolicy(nn.Module):
@@ -395,8 +408,10 @@ class DPPOFineTuningPolicy(nn.Module):
         self,
         base_vla_hidden,
         ft_vla_hidden,
-        deterministic=False,
+        sampling_mode=DiffusionActionHead.EXPLORATION_MODE,
         min_sampling_std=0.05,
+        min_logprob_std=None,
+        randn_clip_value=3.0,
         initial_noise=None,
         generator=None,
     ):
@@ -418,6 +433,11 @@ class DPPOFineTuningPolicy(nn.Module):
         batch_size = base_vla_hidden.shape[0]
         device = base_vla_hidden.device
 
+        if min_logprob_std is None:
+            min_logprob_std = min_sampling_std
+        if float(min_logprob_std) <= 0.0:
+            raise ValueError("min_logprob_std must be positive")
+
         if initial_noise is not None:
             x_t = initial_noise.to(device=device, dtype=torch.float32)
             expected_shape = (batch_size, self.action_dim)
@@ -425,12 +445,6 @@ class DPPOFineTuningPolicy(nn.Module):
                 raise ValueError(
                     f"initial_noise must have shape {expected_shape}, got {tuple(x_t.shape)}"
                 )
-        elif deterministic:
-            x_t = torch.zeros(
-                (batch_size, self.action_dim),
-                device=device,
-                dtype=torch.float32,
-            )
         else:
             x_t = torch.randn(
                 (batch_size, self.action_dim),
@@ -452,24 +466,27 @@ class DPPOFineTuningPolicy(nn.Module):
             else:
                 active_actor = self.actor
                 active_hidden = base_vla_hidden
-            mean, std = active_actor.reverse_transition_stats(
+            mean, native_std = active_actor.reverse_transition_stats(
                 x_t,
                 t_batch,
                 active_hidden,
-                min_std=min_sampling_std,
+                min_std=0.0,
             )
-            if deterministic:
-                x_prev = mean
-            else:
-                transition_noise = torch.randn(
-                    mean.shape,
-                    device=mean.device,
-                    dtype=mean.dtype,
-                    generator=generator,
-                )
-                x_prev = mean + std * transition_noise
+            sampling_std = active_actor.sampling_std(
+                native_std,
+                t_batch,
+                sampling_mode,
+                min_sampling_std,
+            )
+            transition_noise = active_actor.clipped_transition_noise(
+                mean,
+                generator,
+                randn_clip_value,
+            )
+            x_prev = mean + sampling_std * transition_noise
+            logprob_std = torch.clamp(native_std, min=float(min_logprob_std))
             log_probs.append(
-                active_actor.gaussian_transition_log_prob(x_prev, mean, std)
+                active_actor.gaussian_transition_log_prob(x_prev, mean, logprob_std)
             )
             chain.append(x_prev)
             x_t = x_prev
