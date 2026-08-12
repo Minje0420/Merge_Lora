@@ -23,6 +23,15 @@ CRITIC_PRIVILEGED_DIM = 9
 CRITIC_CONTEXT_DIM = POLICY_CONTEXT_DIM + CRITIC_PRIVILEGED_DIM
 STABLE_LINEAR_SPEED_THRESHOLD = 0.01
 STABLE_ANGULAR_SPEED_THRESHOLD = 0.10
+# BC records one sample every three 100 Hz collector loops. Each loop advances
+# five 500 Hz physics ticks, so one recorded action spans exactly 15 ticks.
+PHYSICS_HZ = 500
+DEFAULT_ACTION_SUBSTEPS = 15
+CONTROL_HZ = PHYSICS_HZ / DEFAULT_ACTION_SUBSTEPS
+CONTROL_DT_SECONDS = DEFAULT_ACTION_SUBSTEPS / PHYSICS_HZ
+EPISODE_DURATION_SECONDS = 15.0
+DEFAULT_MAX_STEPS = int(round(EPISODE_DURATION_SECONDS * CONTROL_HZ))
+CONTROL_PROTOCOL = "bc_recording_33hz_15s_v1"
 
 
 def is_stable_motion(linear_speed, angular_speed):
@@ -330,11 +339,15 @@ class MilestoneTaskReward:
 class SkillTaskEnv:
     """Single SO-101 pick-and-place environment used by training and eval."""
 
-    def __init__(self, urdf_path, seed=0, action_substeps=50):
+    def __init__(self, urdf_path, seed=0, action_substeps=DEFAULT_ACTION_SUBSTEPS):
         self.rng = np.random.default_rng(seed)
         self.action_substeps = int(action_substeps)
+        if self.action_substeps <= 0:
+            raise ValueError("action_substeps must be positive")
+        self.control_dt_seconds = self.action_substeps / PHYSICS_HZ
+        self.control_hz = PHYSICS_HZ / self.action_substeps
         self.scene = sapien.Scene()
-        self.scene.set_timestep(1.0 / 500.0)
+        self.scene.set_timestep(1.0 / PHYSICS_HZ)
         self.scene.set_ambient_light([0.5, 0.5, 0.5])
         self.scene.add_directional_light(
             [0, 1, -1], [0.8, 0.8, 0.8], shadow=True

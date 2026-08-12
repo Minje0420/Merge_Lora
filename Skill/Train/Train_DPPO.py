@@ -25,7 +25,14 @@ if str(MAIN_DIR) not in sys.path:
 
 from action_head import DPPOFineTuningPolicy, DiffusionActionHead  # noqa: E402
 from dppo_env import (  # noqa: E402
+    CONTROL_DT_SECONDS,
+    CONTROL_HZ,
+    CONTROL_PROTOCOL,
     CRITIC_CONTEXT_DIM,
+    DEFAULT_ACTION_SUBSTEPS,
+    DEFAULT_MAX_STEPS,
+    EPISODE_DURATION_SECONDS,
+    PHYSICS_HZ,
     PolicyConditioner,
     MilestoneTaskReward,
     SkillTaskEnv,
@@ -35,11 +42,13 @@ from dppo_env import (  # noqa: E402
 )
 
 
-CHECKPOINT_FORMAT_VERSION = 7
+CHECKPOINT_FORMAT_VERSION = 8
 REWARD_MODE = "milestone_contact_v3_physical_terminal"
 STATE_SCHEMA = "milestone_contact_v2_asymmetric_critic"
-EVALUATION_PROTOCOL = "fixed_seed_v1"
+EVALUATION_PROTOCOL = "fixed_seed_v2_bc33hz_15s"
 DEFAULT_EVAL_SEED_OFFSET = 3_000_000
+DEFAULT_GAMMA = 0.99 ** (CONTROL_DT_SECONDS / 0.1)
+DEFAULT_GAE_LAMBDA = 0.95 ** (CONTROL_DT_SECONDS / 0.1)
 BEST_SCORE_KEYS = (
     "milestones/6_success_rate",
     "milestones/5_lower_rate",
@@ -75,14 +84,19 @@ def parse_args():
     )
     parser.add_argument("--epochs", type=int, default=120)
     parser.add_argument("--rollouts", type=int, default=16)
-    parser.add_argument("--max-steps", type=int, default=150)
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=DEFAULT_MAX_STEPS,
+        help="Fixed at 500: 15 seconds under the canonical 33.33 Hz control rate.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--actor-lr", type=float, default=5e-6)
     parser.add_argument("--conditioner-lr", type=float, default=2e-5)
     parser.add_argument("--critic-lr", type=float, default=3e-4)
-    parser.add_argument("--gamma", type=float, default=0.99)
-    parser.add_argument("--gae-lambda", type=float, default=0.95)
+    parser.add_argument("--gamma", type=float, default=DEFAULT_GAMMA)
+    parser.add_argument("--gae-lambda", type=float, default=DEFAULT_GAE_LAMBDA)
     parser.add_argument("--clip-eps", type=float, default=0.05)
     parser.add_argument("--value-clip", type=float, default=0.2)
     parser.add_argument("--target-kl", type=float, default=0.02)
@@ -145,6 +159,11 @@ def parse_args():
         reward_mode=REWARD_MODE,
         state_schema=STATE_SCHEMA,
         evaluation_protocol=EVALUATION_PROTOCOL,
+        control_protocol=CONTROL_PROTOCOL,
+        physics_hz=PHYSICS_HZ,
+        action_substeps=DEFAULT_ACTION_SUBSTEPS,
+        control_hz=CONTROL_HZ,
+        episode_seconds=EPISODE_DURATION_SECONDS,
     )
     return parser.parse_args()
 
@@ -194,6 +213,11 @@ def summarize_episode_outcomes(summaries):
     failures = sum(bool(item["failed"]) for item in summaries)
     timeouts = sum(bool(item.get("truncated", False)) for item in summaries)
     successful_steps = [item["steps"] for item in summaries if item["success"]]
+    successful_seconds = [
+        item.get("elapsed_seconds", item["steps"] * CONTROL_DT_SECONDS)
+        for item in summaries
+        if item["success"]
+    ]
     success_ci_low, success_ci_high = wilson_interval(successes, episodes)
 
     return {
@@ -243,6 +267,22 @@ def summarize_episode_outcomes(summaries):
         "metrics/mean_success_steps": (
             float(np.mean(successful_steps)) if successful_steps else 0.0
         ),
+        "metrics/mean_episode_seconds": float(
+            np.mean(
+                [
+                    item.get(
+                        "elapsed_seconds",
+                        item["steps"] * CONTROL_DT_SECONDS,
+                    )
+                    for item in summaries
+                ]
+            )
+        ),
+        "metrics/mean_success_seconds": (
+            float(np.mean(successful_seconds))
+            if successful_seconds
+            else 0.0
+        ),
         "counts/successes": int(successes),
         "counts/floor_failures": int(failures),
         "counts/timeouts": int(timeouts),
@@ -270,6 +310,7 @@ def global_best_metadata(payload):
         "reward_mode": payload["reward_mode"],
         "state_schema": payload["state_schema"],
         "evaluation_protocol": payload["evaluation_protocol"],
+        "control_protocol": payload["control_protocol"],
         "best_score_keys": list(payload["best_score_keys"]),
         "evaluation": payload["evaluation"],
         "run_dir": payload["run_dir"],
@@ -283,6 +324,7 @@ def should_replace_global_best(candidate, incumbent):
         "reward_mode",
         "state_schema",
         "evaluation_protocol",
+        "control_protocol",
         "best_score_keys",
     )
     if incumbent is None or any(
@@ -297,6 +339,9 @@ def should_replace_global_best(candidate, incumbent):
         "seed_offset",
         "episodes",
         "max_steps",
+        "action_substeps",
+        "control_hz",
+        "episode_seconds",
         "required_dwell",
         "sampling_mode",
     )
@@ -312,6 +357,18 @@ def should_replace_global_best(candidate, incumbent):
 
 def validate_checkpoint_contract(checkpoint, args, compare_training_config=False):
     """Reject checkpoints produced by an incompatible DPPO/reward protocol."""
+    if (
+        int(args.physics_hz) != PHYSICS_HZ
+        or int(args.action_substeps) != DEFAULT_ACTION_SUBSTEPS
+        or int(args.max_steps) != DEFAULT_MAX_STEPS
+        or not math.isclose(float(args.control_hz), CONTROL_HZ)
+        or not math.isclose(
+            float(args.episode_seconds), EPISODE_DURATION_SECONDS
+        )
+    ):
+        raise ValueError(
+            "Runtime does not satisfy the canonical 33.33 Hz/15 s contract"
+        )
     if int(checkpoint.get("format_version", -1)) != CHECKPOINT_FORMAT_VERSION:
         raise ValueError(
             f"Checkpoint format must be v{CHECKPOINT_FORMAT_VERSION}; old reward "
@@ -329,6 +386,8 @@ def validate_checkpoint_contract(checkpoint, args, compare_training_config=False
         raise ValueError("Checkpoint uses a different observation schema")
     if checkpoint.get("evaluation_protocol") != args.evaluation_protocol:
         raise ValueError("Checkpoint uses a different fixed-seed evaluation protocol")
+    if checkpoint.get("control_protocol") != args.control_protocol:
+        raise ValueError("Checkpoint uses a different environment control protocol")
     if tuple(checkpoint.get("best_score_keys", ())) != BEST_SCORE_KEYS:
         raise ValueError("Checkpoint uses a different best-model selection rule")
 
@@ -338,6 +397,11 @@ def validate_checkpoint_contract(checkpoint, args, compare_training_config=False
             "seed",
             "rollouts",
             "max_steps",
+            "control_protocol",
+            "physics_hz",
+            "action_substeps",
+            "control_hz",
+            "episode_seconds",
             "actor_lr",
             "conditioner_lr",
             "critic_lr",
@@ -418,6 +482,7 @@ def save_weight_event(args, run_dir, dppo_policy, payload, tag, global_copy):
         "reward_mode": payload["reward_mode"],
         "state_schema": payload["state_schema"],
         "evaluation_protocol": payload["evaluation_protocol"],
+        "control_protocol": payload["control_protocol"],
         "evaluation": payload["evaluation"],
         "best_evaluation": payload["best_evaluation"],
         "best_score_keys": payload["best_score_keys"],
@@ -556,6 +621,7 @@ def collect_rollouts(
         env = SkillTaskEnv(
             SKILL_DIR / "so101" / "so_arm101.urdf",
             seed=env_seed,
+            action_substeps=args.action_substeps,
         )
         reward_model = MilestoneTaskReward(
             required_dwell_steps=args.required_dwell,
@@ -692,6 +758,7 @@ def collect_rollouts(
         summary = {
             "seed": env_seed,
             "steps": len(episode),
+            "elapsed_seconds": len(episode) * CONTROL_DT_SECONDS,
             "reward": total_reward,
             "contact": seen_contact,
             "lift": seen_lift,
@@ -904,6 +971,7 @@ def evaluate_policy(
         env = SkillTaskEnv(
             SKILL_DIR / "so101" / "so_arm101.urdf",
             seed=env_seed,
+            action_substeps=args.action_substeps,
         )
         reward_model = MilestoneTaskReward(
             required_dwell_steps=args.required_dwell,
@@ -974,6 +1042,7 @@ def evaluate_policy(
             {
                 "seed": env_seed,
                 "steps": step + 1,
+                "elapsed_seconds": (step + 1) * CONTROL_DT_SECONDS,
                 "reward": total_reward,
                 "success": success,
                 "failed": failed,
@@ -997,9 +1066,13 @@ def evaluate_policy(
     metrics = summarize_episode_outcomes(summaries)
     result = {
         "evaluation_protocol": args.evaluation_protocol,
+        "control_protocol": args.control_protocol,
         "seed_offset": int(seed_offset),
         "episodes": episodes,
         "max_steps": int(args.max_steps),
+        "action_substeps": int(args.action_substeps),
+        "control_hz": float(args.control_hz),
+        "episode_seconds": float(args.episode_seconds),
         "required_dwell": int(args.required_dwell),
         "sampling_mode": sampling_mode,
         "successes": metrics["counts/successes"],
@@ -1048,6 +1121,7 @@ def checkpoint_payload(
         "reward_mode": args.reward_mode,
         "state_schema": args.state_schema,
         "evaluation_protocol": args.evaluation_protocol,
+        "control_protocol": args.control_protocol,
         "best_score_keys": BEST_SCORE_KEYS,
         "run_dir": str(run_dir),
     }
@@ -1091,6 +1165,10 @@ def validate_args(args):
         raise ValueError("--randn-clip-value must be positive")
     if args.max_steps <= 0:
         raise ValueError("--max-steps must be positive")
+    if args.max_steps != DEFAULT_MAX_STEPS:
+        raise ValueError(
+            f"Canonical 15-second DPPO uses exactly {DEFAULT_MAX_STEPS} steps"
+        )
     if args.required_dwell < 1:
         raise ValueError("--required-dwell must be at least 1")
     if args.eval_every <= 0 or args.eval_episodes <= 0:
@@ -1114,7 +1192,11 @@ def main():
         for key, value in vars(args).items()
     }
     json_dump(run_dir / "config.json", serializable_config)
-    print(f"[run] DPPO label={args.run_label} session: {run_dir}")
+    print(
+        f"[run] DPPO label={args.run_label} session={run_dir} "
+        f"control={args.control_hz:.2f}Hz horizon={args.episode_seconds:.1f}s/"
+        f"{args.max_steps}steps"
+    )
 
     with (SKILL_DIR / "dataset_stats.json").open("r", encoding="utf-8") as handle:
         stats = json.load(handle)

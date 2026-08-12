@@ -16,8 +16,16 @@ if str(TRAIN_DIR) not in sys.path:
     sys.path.insert(0, str(TRAIN_DIR))
 
 from Train_DPPO import (  # noqa: E402
+    CONTROL_HZ,
+    CONTROL_PROTOCOL,
+    DEFAULT_ACTION_SUBSTEPS,
     DEFAULT_EVAL_SEED_OFFSET,
+    DEFAULT_GAE_LAMBDA,
+    DEFAULT_GAMMA,
+    DEFAULT_MAX_STEPS,
+    EPISODE_DURATION_SECONDS,
     EVALUATION_PROTOCOL,
+    PHYSICS_HZ,
     REWARD_MODE,
     STATE_SCHEMA,
     evaluate_policy,
@@ -36,7 +44,11 @@ def parse_args():
         "--seed-offset", type=int, default=DEFAULT_EVAL_SEED_OFFSET
     )
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--max-steps", type=int)
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        help="Optional explicit confirmation of the fixed 500-step horizon.",
+    )
     parser.add_argument(
         "--eval-with-exploration",
         action="store_true",
@@ -51,15 +63,23 @@ def main():
         raise ValueError("--episodes must be positive")
     if cli.seed_offset < 0:
         raise ValueError("--seed-offset must be non-negative")
-    if cli.max_steps is not None and cli.max_steps <= 0:
-        raise ValueError("--max-steps must be positive")
+    if cli.max_steps is not None and cli.max_steps != DEFAULT_MAX_STEPS:
+        raise ValueError(
+            f"Canonical 15-second evaluation uses {DEFAULT_MAX_STEPS} steps"
+        )
     device = torch.device(cli.device if torch.cuda.is_available() else "cpu")
     checkpoint = torch.load(cli.checkpoint, map_location=device, weights_only=False)
     config = dict(checkpoint.get("config", {}))
     if cli.max_steps is not None:
         config["max_steps"] = cli.max_steps
-    config.setdefault("max_steps", 150)
-    config.setdefault("gamma", 0.99)
+    config.setdefault("max_steps", DEFAULT_MAX_STEPS)
+    config.setdefault("gamma", DEFAULT_GAMMA)
+    config.setdefault("gae_lambda", DEFAULT_GAE_LAMBDA)
+    config.setdefault("control_protocol", CONTROL_PROTOCOL)
+    config.setdefault("physics_hz", PHYSICS_HZ)
+    config.setdefault("action_substeps", DEFAULT_ACTION_SUBSTEPS)
+    config.setdefault("control_hz", CONTROL_HZ)
+    config.setdefault("episode_seconds", EPISODE_DURATION_SECONDS)
     config.setdefault("required_dwell", 1)
     config.setdefault("min_sampling_std", 0.05)
     config.setdefault("min_logprob_std", 0.10)

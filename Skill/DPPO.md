@@ -24,7 +24,17 @@
 policy에는 해당 privileged state가 들어가지 않는다. 시간 제한 종료는 terminal
 실패로 처리하지 않고 bootstrap한다.
 
-checkpoint format v7에는 고정 actor, `actor_ft`, conditioner, critic, optimizer,
+BC 데이터 기록과 DPPO의 action 간격은 동일하게 맞춘다. 물리는 500 Hz이고,
+action 하나를 15 physics substep 동안 유지하므로 제어 주기는 33.33 Hz, 한 step은
+0.03초이다. episode는 정확히 500 action step, 즉 물리 시간 15초이다. 이 timing은
+학습과 자동·수동 평가에서 동일한 고정 환경 계약이며 마찰과 큐브 초기 높이는
+변경하지 않았다. `time_bonus` 계수는 0.0이므로 step 수에 따른 실제 보상은 없다.
+
+10 Hz에서 쓰던 gamma 0.99와 GAE lambda 0.95의 초 단위 감쇠를 보존하기 위해
+33.33 Hz 기본값은 각각 약 0.99699와 0.98473으로 환산한다. diffusion 내부의
+`--gamma-denoising`은 환경 제어 주기와 무관하므로 0.99를 유지한다.
+
+checkpoint format v8에는 고정 actor, `actor_ft`, conditioner, critic, optimizer,
 하이퍼파라미터 계약과 고정 시드 평가 결과가 함께 저장된다. resume 시 `--epochs`를
 제외한 학습 계약이 저장값과 달라지면 즉시 거부한다. 따라서 이어서 학습할 때도
 원래 명령의 모든 하이퍼파라미터를 동일하게 다시 적어야 한다.
@@ -123,10 +133,10 @@ saved_weights/<session-start>/checkpoints/dppo_final.pt
 | 28 | target KL 0.04 | KL 조기 중단을 더 느슨하게 적용 |
 | 29 | PPO epochs 1 | rollout 재사용 감소 효과 확인 |
 | 30 | PPO epochs 4 | rollout 재사용 증가 효과 확인 |
-| 31 | gamma 0.98, GAE 0.90 | 짧고 저분산인 credit assignment |
-| 32 | gamma 0.98, GAE 0.98 | 짧고 고분산인 credit assignment |
-| 33 | gamma 0.995, GAE 0.90 | 긴 horizon과 낮은 GAE 조합 |
-| 34 | gamma 0.995, GAE 0.98 | 긴 horizon과 높은 GAE 조합 |
+| 31 | gamma 0.994, GAE 0.969 | 구 10 Hz의 0.98/0.90을 33.33 Hz로 환산 |
+| 32 | gamma 0.994, GAE 0.994 | 구 10 Hz의 0.98/0.98을 33.33 Hz로 환산 |
+| 33 | gamma 0.9985, GAE 0.969 | 구 10 Hz의 0.995/0.90을 33.33 Hz로 환산 |
+| 34 | gamma 0.9985, GAE 0.994 | 구 10 Hz의 0.995/0.98을 33.33 Hz로 환산 |
 | 35 | critic LR 1e-4 | critic의 느린 학습이 안정적인지 확인 |
 | 36 | critic LR 1e-3 | critic의 빠른 학습이 유리한지 확인 |
 | 37 | 최종 후보 A, seed 43 | 1위 설정의 seed 재현성 확인 |
