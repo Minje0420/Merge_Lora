@@ -12,7 +12,6 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from peft import PeftModel
 from PIL import Image
 from transformers import AutoModelForVision2Seq, AutoProcessor
@@ -42,7 +41,7 @@ from dppo_env import (  # noqa: E402
 )
 
 
-CHECKPOINT_FORMAT_VERSION = 9
+CHECKPOINT_FORMAT_VERSION = 10
 REWARD_MODE = "milestone_contact_v3_physical_terminal"
 STATE_SCHEMA = "milestone_contact_v2_asymmetric_critic"
 EVALUATION_PROTOCOL = "fixed_seed_v2_bc33hz_15s"
@@ -109,6 +108,52 @@ def dppo_policy_clip_coef(denoise_inds, denoising_steps, clip_eps):
     return DPPO_CLIP_BASE + (float(clip_eps) - DPPO_CLIP_BASE) * (
         numerator / denominator
     )
+
+
+def dppo_bc_regularization_loss(
+    dppo_policy,
+    base_state,
+    current_state,
+    denoising_steps,
+    min_sampling_std,
+    min_logprob_std,
+    randn_clip_value,
+):
+    """Official DPPO BC loss on counterfactual frozen-teacher transitions."""
+    if denoising_steps != dppo_policy.ft_denoising_steps:
+        raise ValueError("BC denoising steps must match the fine-tuned actor")
+    with torch.no_grad():
+        teacher_sample = dppo_policy.actor.sample_with_chain(
+            base_state,
+            sampling_mode=DiffusionActionHead.EXPLORATION_MODE,
+            min_sampling_std=min_sampling_std,
+            min_logprob_std=min_logprob_std,
+            randn_clip_value=randn_clip_value,
+        )
+        teacher_chain = teacher_sample.chain[:, -(denoising_steps + 1) :]
+
+    batch_size = teacher_chain.shape[0]
+    action_dim = teacher_chain.shape[-1]
+    x_t = teacher_chain[:, :-1].reshape(-1, action_dim)
+    x_prev = teacher_chain[:, 1:].reshape(-1, action_dim)
+    timesteps = torch.arange(
+        denoising_steps - 1,
+        -1,
+        -1,
+        device=teacher_chain.device,
+        dtype=torch.long,
+    ).repeat(batch_size)
+    repeated_state = current_state.repeat_interleave(denoising_steps, dim=0)
+    bc_log_prob_components = dppo_policy.transition_log_prob_components(
+        x_t,
+        x_prev,
+        timesteps,
+        repeated_state,
+        min_std=min_logprob_std,
+    )
+    return -bc_log_prob_components.clamp(
+        min=DPPO_LOGPROB_MIN, max=DPPO_LOGPROB_MAX
+    ).mean()
 
 
 def parse_args():
@@ -938,14 +983,18 @@ def update_actor(
             )
             policy_loss = torch.maximum(loss_unclipped, loss_clipped).mean()
 
-            current_mean, _ = dppo_policy.reverse_transition_stats(
-                x_t, timestep, state, min_std=args.min_logprob_std
-            )
-            with torch.no_grad():
-                anchor_mean, _ = dppo_policy.actor.reverse_transition_stats(
-                    x_t, timestep, base_state, min_std=args.min_logprob_std
+            if args.bc_coef > 0.0:
+                bc_loss = dppo_bc_regularization_loss(
+                    dppo_policy,
+                    base_state,
+                    state,
+                    denoising_steps,
+                    args.min_sampling_std,
+                    args.min_logprob_std,
+                    args.randn_clip_value,
                 )
-            bc_loss = F.mse_loss(current_mean, anchor_mean)
+            else:
+                bc_loss = policy_loss.new_zeros(())
             loss = policy_loss + args.bc_coef * bc_loss
 
             optimizer.zero_grad()

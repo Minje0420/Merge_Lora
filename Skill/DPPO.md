@@ -34,7 +34,7 @@ action 하나를 15 physics substep 동안 유지하므로 제어 주기는 33.3
 33.33 Hz 기본값은 각각 약 0.99699와 0.98473으로 환산한다. diffusion 내부의
 `--gamma-denoising`은 환경 제어 주기와 무관하므로 0.99를 유지한다.
 
-checkpoint format v9에는 고정 actor, `actor_ft`, conditioner, critic, optimizer,
+checkpoint format v10에는 고정 actor, `actor_ft`, conditioner, critic, optimizer,
 하이퍼파라미터 계약과 고정 시드 평가 결과가 함께 저장된다. resume 시 `--epochs`를
 제외한 학습 계약이 저장값과 달라지면 즉시 거부한다. 따라서 이어서 학습할 때도
 원래 명령의 모든 하이퍼파라미터를 동일하게 다시 적어야 한다.
@@ -98,6 +98,10 @@ saved_weights/<session-start>/checkpoints/dppo_final.pt
 ## 42회 하이퍼파라미터 탐색 기록
 
 기본값은 BC=`--bc-coef`, LR=`--actor-lr`, C-LR=`--conditioner-lr`이다.
+BC가 0보다 크면 frozen BC actor가 동일 관측에서 counterfactual diffusion
+chain을 샘플링하고, 현재 `actor_ft`와 conditioner가 그 teacher transition의
+log-probability를 높이도록 학습한다. BC가 0이면 이 teacher sampling과 loss를
+완전히 생략하는 순수 DPPO이다.
 1~36번은 seed 42로 20 epoch screening하고, 각 묶음에서 결과를 본 뒤 범위를
 좁힌다. 별표(`BC*`, `LR*`)는 앞선 결과로 정하는 현재 최적값이다.
 
@@ -106,15 +110,15 @@ saved_weights/<session-start>/checkpoints/dppo_final.pt
 | 1 | BC 0.00, LR 2.5e-6, C-LR 1e-5 | 낮은 LR의 순수 PPO 기준선 |
 | 2 | BC 0.00, LR 5e-6, C-LR 2e-5 | 중간 LR의 순수 PPO 기준선 |
 | 3 | BC 0.00, LR 1e-5, C-LR 4e-5 | 높은 LR의 순수 PPO 기준선 |
-| 4 | BC 0.10, LR 2.5e-6, C-LR 1e-5 | 약한 BC anchor와 낮은 LR |
-| 5 | BC 0.10, LR 5e-6, C-LR 2e-5 | 약한 BC anchor와 중간 LR |
-| 6 | BC 0.10, LR 1e-5, C-LR 4e-5 | 약한 BC anchor와 높은 LR |
-| 7 | BC 0.30, LR 2.5e-6, C-LR 1e-5 | 강한 BC anchor와 낮은 LR |
-| 8 | BC 0.30, LR 5e-6, C-LR 2e-5 | 강한 BC anchor와 중간 LR |
-| 9 | BC 0.30, LR 1e-5, C-LR 4e-5 | 강한 BC anchor와 높은 LR |
+| 4 | BC 0.10, LR 2.5e-6, C-LR 1e-5 | 약한 teacher BC와 낮은 LR |
+| 5 | BC 0.10, LR 5e-6, C-LR 2e-5 | 약한 teacher BC와 중간 LR |
+| 6 | BC 0.10, LR 1e-5, C-LR 4e-5 | 약한 teacher BC와 높은 LR |
+| 7 | BC 0.30, LR 2.5e-6, C-LR 1e-5 | 강한 teacher BC와 낮은 LR |
+| 8 | BC 0.30, LR 5e-6, C-LR 2e-5 | 강한 teacher BC와 중간 LR |
+| 9 | BC 0.30, LR 1e-5, C-LR 4e-5 | 강한 teacher BC와 높은 LR |
 | 10 | BC 0.05, LR 5e-6, C-LR 2e-5 | BC 0과 0.1 사이를 세분화 |
 | 11 | BC 0.20, LR 5e-6, C-LR 2e-5 | BC 0.1과 0.3 사이를 세분화 |
-| 12 | BC 0.50, LR 5e-6, C-LR 2e-5 | 더 강한 BC anchor의 상한 확인 |
+| 12 | BC 0.50, LR 5e-6, C-LR 2e-5 | 더 강한 teacher BC의 상한 확인 |
 | 13 | BC* 아래쪽 중간값, LR* | 현재 최적 BC의 아래 구간 축소 |
 | 14 | BC* 위쪽 중간값, LR* | 현재 최적 BC의 위 구간 축소 |
 | 15 | BC*, LR* 아래쪽 중간값 | 현재 최적 actor LR의 아래 구간 축소 |
