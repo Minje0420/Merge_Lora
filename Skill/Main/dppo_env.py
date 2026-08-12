@@ -21,6 +21,16 @@ JOINT_NAMES = [
 POLICY_CONTEXT_DIM = 15
 CRITIC_PRIVILEGED_DIM = 9
 CRITIC_CONTEXT_DIM = POLICY_CONTEXT_DIM + CRITIC_PRIVILEGED_DIM
+STABLE_LINEAR_SPEED_THRESHOLD = 0.01
+STABLE_ANGULAR_SPEED_THRESHOLD = 0.10
+
+
+def is_stable_motion(linear_speed, angular_speed):
+    """Return whether cube motion is below the placement thresholds."""
+    return bool(
+        float(linear_speed) < STABLE_LINEAR_SPEED_THRESHOLD
+        and float(angular_speed) < STABLE_ANGULAR_SPEED_THRESHOLD
+    )
 
 
 class PolicyConditioner(nn.Module):
@@ -161,9 +171,10 @@ class MilestoneTaskReward:
     SUCCESS_REWARD = 5.0     # Stage 6
     TIME_BONUS_PER_STEP = 0.0
 
-    def __init__(self, required_dwell_steps=1, required_grasp_dwell_steps=1):
+    def __init__(self, required_dwell_steps=1):
         self.required_dwell_steps = int(required_dwell_steps)
-        self.required_grasp_dwell_steps = int(required_grasp_dwell_steps)
+        if self.required_dwell_steps < 1:
+            raise ValueError("required_dwell_steps must be at least 1")
         self.stage1_grasped = False
         self.stage2_lifted = False
         self.highest_nav_bin = 0
@@ -276,15 +287,15 @@ class MilestoneTaskReward:
         success = False
         failed = False
 
-        # 에이전트가 명시적으로 집게를 열었거나(Open), 물리적으로 큐브를 놓친(No Contact) 경우 모두 '놓기'로 간주
-        is_released = measurements.gripper_open or not measurements.opposing_gripper_contact
+        # 명령값이 아니라 실제 양쪽 jaw 접촉이 사라졌을 때만 release로 판정한다.
+        is_released = not measurements.opposing_gripper_contact
 
         if is_released and measurements.stable:
-            # 멈췄을 때 바닥에 물리적으로 닿아있으면 실패
-            if measurements.cube_floor_contact and not measurements.cube_blue_contact:
+            # 접시 가장자리에서 바닥과 동시에 접촉하면 바닥 실패가 우선한다.
+            if measurements.cube_floor_contact:
                 failed = True
                 self.placement_dwell = 0
-            # 제대로 하강 단계를 거친 후 파란 접시에 안착하면 성공
+            # 높이/중심의 간접 추정 대신 실제 파란 접시 접촉으로 판정한다.
             elif self.stage5_lowered and measurements.cube_blue_contact:
                 self.placement_dwell += 1
                 if self.placement_dwell >= self.required_dwell_steps:
@@ -304,7 +315,6 @@ class MilestoneTaskReward:
         components["stage"] = float(self.policy_features()[0] * 6.0)
         components["nav_bin"] = float(self.highest_nav_bin)
         components["dwell"] = float(self.placement_dwell)
-        components["secure_grasp_dwell"] = 0.0
         
         return RewardResult(
             reward=float(reward),
@@ -581,7 +591,7 @@ class SkillTaskEnv:
         dy = abs(cube_pos[1] - blue_pos[1])
         is_near_blue = bool(dx < 0.10 and dy < 0.10)
         
-        stable = linear_speed < 0.08 and angular_speed < 0.50
+        stable = is_stable_motion(linear_speed, angular_speed)
         
         carried = bool(gripper_closed and (is_lifted_physically or is_past_midpoint or is_near_blue))
         
@@ -590,10 +600,10 @@ class SkillTaskEnv:
         centered = bool(dx < 0.055 and dy < 0.055)
         
         placement_candidate = bool(
-            centered                                # dx < 0.055, dy < 0.055
-            and (0.050 <= cube_pos[2] <= 0.060)     # 높이 5~6cm (바닥에 닿지 않음 보장)
-            and gripper_released                    # 손을 뗌
-            and stable                              # 정지 상태
+            not opposing_gripper_contact
+            and cube_blue_contact
+            and not cube_floor_contact
+            and stable
         )
         return TaskMeasurements(
             gripper_cube_distance=float(np.linalg.norm(gripper_pos - cube_pos)),
@@ -618,7 +628,7 @@ class SkillTaskEnv:
             stable=stable,
             placement_candidate=placement_candidate,
             is_near_blue=is_near_blue,
-            fallen=bool(cube_floor_contact and not cube_blue_contact),
+            fallen=bool(cube_floor_contact),
         )
 
 

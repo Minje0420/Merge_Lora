@@ -21,9 +21,12 @@ resumed by the corrected trainer.
 The reward's current stage, navigation bin, and stable-placement dwell are
 visible to the policy and critic. The critic additionally receives
 training-only simulator geometry/contact measurements (asymmetric critic); the
-policy does not. A grasp requires fixed-jaw and moving-jaw contact, closed
-gripper, lift, and two consecutive control decisions. The old
-potential-reward checkpoints must not be resumed under this scheme.
+policy does not. A grasp requires fixed-jaw and moving-jaw contact with a
+closed gripper. Final placement requires the lowering milestone, loss of the
+two-jaw grasp, physical blue-plate contact, linear speed below 0.01 m/s, and
+angular speed below 0.10 rad/s. Any simultaneous floor contact is failure,
+even at the plate edge. The old potential-reward checkpoints must not be
+resumed under this scheme.
 
 Each launch uses a `saved_weights/{session-start}/` unique session directory.
 `best` and normal-completion `final` weights are dual-saved both there and in
