@@ -34,7 +34,7 @@ action 하나를 15 physics substep 동안 유지하므로 제어 주기는 33.3
 33.33 Hz 기본값은 각각 약 0.99699와 0.98473으로 환산한다. diffusion 내부의
 `--gamma-denoising`은 환경 제어 주기와 무관하므로 0.99를 유지한다.
 
-checkpoint format v8에는 고정 actor, `actor_ft`, conditioner, critic, optimizer,
+checkpoint format v9에는 고정 actor, `actor_ft`, conditioner, critic, optimizer,
 하이퍼파라미터 계약과 고정 시드 평가 결과가 함께 저장된다. resume 시 `--epochs`를
 제외한 학습 계약이 저장값과 달라지면 즉시 거부한다. 따라서 이어서 학습할 때도
 원래 명령의 모든 하이퍼파라미터를 동일하게 다시 적어야 한다.

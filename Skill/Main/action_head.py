@@ -15,6 +15,7 @@ class DiffusionChainSample:
     chain: torch.Tensor
     timesteps: torch.Tensor
     log_probs: torch.Tensor
+    log_prob_components: torch.Tensor
 
 class SinusoidalPosEmb(nn.Module):
     def __init__(self, dim):
@@ -200,14 +201,20 @@ class DiffusionActionHead(nn.Module):
         return mean, std
 
     @staticmethod
-    def gaussian_transition_log_prob(x_prev, mean, std):
-        """Mean Gaussian log probability over action dimensions."""
-        log_prob = (
+    def gaussian_transition_log_prob_components(x_prev, mean, std):
+        """Gaussian log probability before reducing action dimensions."""
+        return (
             -0.5 * ((x_prev - mean) / std).square()
             - torch.log(std)
             - 0.5 * math.log(2.0 * math.pi)
         )
-        return log_prob.mean(dim=-1)
+
+    @classmethod
+    def gaussian_transition_log_prob(cls, x_prev, mean, std):
+        """Mean Gaussian log probability over action dimensions."""
+        return cls.gaussian_transition_log_prob_components(
+            x_prev, mean, std
+        ).mean(dim=-1)
 
     @classmethod
     def sampling_std(cls, native_std, timesteps, sampling_mode, min_sampling_std):
@@ -261,6 +268,22 @@ class DiffusionActionHead(nn.Module):
         )
         return self.gaussian_transition_log_prob(x_prev, mean, std)
 
+    def transition_log_prob_components(
+        self,
+        x_t,
+        x_prev,
+        timesteps,
+        vla_hidden,
+        min_std=0.05,
+    ):
+        mean, std = self.reverse_transition_stats(
+            x_t,
+            timesteps,
+            vla_hidden,
+            min_std=min_std,
+        )
+        return self.gaussian_transition_log_prob_components(x_prev, mean, std)
+
     @torch.no_grad()
     def sample_with_chain(
         self,
@@ -306,6 +329,7 @@ class DiffusionActionHead(nn.Module):
 
         chain = [x_t]
         log_probs = []
+        log_prob_components = []
         unclipped_action = None
         ordered_timesteps = list(reversed(range(self.num_train_timesteps)))
         for t in ordered_timesteps:
@@ -339,9 +363,11 @@ class DiffusionActionHead(nn.Module):
                         float(final_action_clip_value),
                     )
             logprob_std = torch.clamp(native_std, min=float(min_logprob_std))
-            log_probs.append(
-                self.gaussian_transition_log_prob(x_prev, mean, logprob_std)
+            components = self.gaussian_transition_log_prob_components(
+                x_prev, mean, logprob_std
             )
+            log_prob_components.append(components)
+            log_probs.append(components.mean(dim=-1))
             chain.append(x_prev)
             x_t = x_prev
 
@@ -355,6 +381,7 @@ class DiffusionActionHead(nn.Module):
                 ordered_timesteps, device=device, dtype=torch.long
             ),
             log_probs=torch.stack(log_probs, dim=1),
+            log_prob_components=torch.stack(log_prob_components, dim=1),
         )
 
     @torch.no_grad()
@@ -421,6 +448,10 @@ class DPPOFineTuningPolicy(nn.Module):
         """Evaluate PPO likelihoods only under the trainable final-step actor."""
         return self.actor_ft.transition_log_prob(*args, **kwargs)
 
+    def transition_log_prob_components(self, *args, **kwargs):
+        """Return unreduced PPO likelihoods for official per-dimension clipping."""
+        return self.actor_ft.transition_log_prob_components(*args, **kwargs)
+
     @torch.no_grad()
     def sample_with_chain(
         self,
@@ -479,6 +510,7 @@ class DPPOFineTuningPolicy(nn.Module):
 
         chain = [x_t]
         log_probs = []
+        log_prob_components = []
         unclipped_action = None
         ordered_timesteps = list(reversed(range(self.num_train_timesteps)))
         for t in ordered_timesteps:
@@ -518,9 +550,11 @@ class DPPOFineTuningPolicy(nn.Module):
                         float(final_action_clip_value),
                     )
             logprob_std = torch.clamp(native_std, min=float(min_logprob_std))
-            log_probs.append(
-                active_actor.gaussian_transition_log_prob(x_prev, mean, logprob_std)
+            components = active_actor.gaussian_transition_log_prob_components(
+                x_prev, mean, logprob_std
             )
+            log_prob_components.append(components)
+            log_probs.append(components.mean(dim=-1))
             chain.append(x_prev)
             x_t = x_prev
 
@@ -534,4 +568,5 @@ class DPPOFineTuningPolicy(nn.Module):
                 ordered_timesteps, device=device, dtype=torch.long
             ),
             log_probs=torch.stack(log_probs, dim=1),
+            log_prob_components=torch.stack(log_prob_components, dim=1),
         )

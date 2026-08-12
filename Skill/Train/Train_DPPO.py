@@ -42,7 +42,7 @@ from dppo_env import (  # noqa: E402
 )
 
 
-CHECKPOINT_FORMAT_VERSION = 8
+CHECKPOINT_FORMAT_VERSION = 9
 REWARD_MODE = "milestone_contact_v3_physical_terminal"
 STATE_SCHEMA = "milestone_contact_v2_asymmetric_critic"
 EVALUATION_PROTOCOL = "fixed_seed_v2_bc33hz_15s"
@@ -57,6 +57,10 @@ BEST_SCORE_KEYS = (
     "milestones/2_lift_rate",
     "milestones/1_grasp_rate",
 )
+DPPO_LOGPROB_MIN = -5.0
+DPPO_LOGPROB_MAX = 2.0
+DPPO_CLIP_BASE = 1e-3
+DPPO_CLIP_RATE = 3.0
 
 
 class ValueNetwork(nn.Module):
@@ -76,6 +80,35 @@ class ValueNetwork(nn.Module):
 
     def forward(self, hidden):
         return self.net(hidden)
+
+
+def dppo_log_ratio(new_log_prob_components, old_log_prob_components):
+    """Official DPPO log-ratio: clamp each action component, then average."""
+    new_log_prob = new_log_prob_components.clamp(
+        min=DPPO_LOGPROB_MIN, max=DPPO_LOGPROB_MAX
+    ).mean(dim=-1)
+    old_log_prob = old_log_prob_components.clamp(
+        min=DPPO_LOGPROB_MIN, max=DPPO_LOGPROB_MAX
+    ).mean(dim=-1)
+    return new_log_prob - old_log_prob
+
+
+def dppo_policy_clip_coef(denoise_inds, denoising_steps, clip_eps):
+    """Official DPPO exponential clip interpolation over denoising steps."""
+    if denoising_steps <= 0:
+        raise ValueError("denoising_steps must be positive")
+    if denoising_steps == 1:
+        # The reference expression divides by K - 1. Use the configured PPO
+        # clip at the only trainable transition instead of producing NaN.
+        return torch.full_like(
+            denoise_inds, float(clip_eps), dtype=torch.float32
+        )
+    progress = denoise_inds.to(dtype=torch.float32) / (denoising_steps - 1)
+    numerator = torch.exp(DPPO_CLIP_RATE * progress) - 1.0
+    denominator = math.exp(DPPO_CLIP_RATE) - 1.0
+    return DPPO_CLIP_BASE + (float(clip_eps) - DPPO_CLIP_BASE) * (
+        numerator / denominator
+    )
 
 
 def parse_args():
@@ -371,8 +404,8 @@ def validate_checkpoint_contract(checkpoint, args, compare_training_config=False
         )
     if int(checkpoint.get("format_version", -1)) != CHECKPOINT_FORMAT_VERSION:
         raise ValueError(
-            f"Checkpoint format must be v{CHECKPOINT_FORMAT_VERSION}; old reward "
-            "or sampler checkpoints cannot be mixed with this trainer."
+            f"Checkpoint format must be v{CHECKPOINT_FORMAT_VERSION}; old reward, "
+            "sampler, or PPO-loss checkpoints cannot be mixed with this trainer."
         )
     if checkpoint.get("actor_structure") != DPPOFineTuningPolicy.STRUCTURE_NAME:
         raise ValueError("Checkpoint does not use the frozen-base/actor-ft split")
@@ -713,7 +746,9 @@ def collect_rollouts(
                     "context": context.cpu(),
                     "critic_state": critic_state.cpu(),
                     "chain": sample.chain[0, -(selected_steps + 1) :].cpu(),
-                    "old_log_probs": sample.log_probs[0, -selected_steps:].cpu(),
+                    "old_log_probs": sample.log_prob_components[
+                        0, -selected_steps:
+                    ].cpu(),
                     "value": value,
                     "reward": reward_result.reward,
                 }
@@ -882,19 +917,21 @@ def update_actor(
                 denoising_steps - denoise_inds.to(torch.float32) - 1
             )
             advantage = advantage * discount.to(device)
-            new_log_prob = dppo_policy.transition_log_prob(
+            new_log_prob_components = dppo_policy.transition_log_prob_components(
                 x_t,
                 x_prev,
                 timestep,
                 state,
                 min_std=args.min_logprob_std,
             )
-            log_ratio = new_log_prob - old_log_prob
-            ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
+            log_ratio = dppo_log_ratio(
+                new_log_prob_components, old_log_prob
+            )
+            ratio = log_ratio.exp()
 
-            progress = denoise_inds.to(device=device, dtype=torch.float32)
-            progress /= max(denoising_steps - 1, 1)
-            clip_coef = 0.001 + (args.clip_eps - 0.001) * progress
+            clip_coef = dppo_policy_clip_coef(
+                denoise_inds.to(device), denoising_steps, args.clip_eps
+            )
             loss_unclipped = -advantage * ratio
             loss_clipped = -advantage * torch.clamp(
                 ratio, 1.0 - clip_coef, 1.0 + clip_coef
