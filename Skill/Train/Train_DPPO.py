@@ -1,4 +1,4 @@
-"""Implementation shared by the canonical Phase 6 experiment entry points."""
+"""Canonical DPPO training entry point for the Skill task."""
 
 import argparse
 import datetime as dt
@@ -70,7 +70,9 @@ class ValueNetwork(nn.Module):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description="Train the canonical Skill DPPO policy from BC weights."
+    )
     parser.add_argument("--epochs", type=int, default=120)
     parser.add_argument("--rollouts", type=int, default=16)
     parser.add_argument("--max-steps", type=int, default=150)
@@ -103,14 +105,22 @@ def parse_args():
         help="First seed of the fixed evaluation set used at every checkpoint.",
     )
     parser.add_argument("--early-stop-success-rate", type=float, default=0.80)
-    # [연금 조건 폐지] 정지(stable) 조건이 이미 바운스를 증명하므로, 1스텝만 만족해도 즉시 성공 인정
+    parser.add_argument(
+        "--disable-early-stop",
+        action="store_true",
+        help="Keep every HPO candidate on the same epoch budget.",
+    )
     parser.add_argument("--required-dwell", type=int, default=1)
     parser.add_argument("--checkpoint-every", type=int, default=5)
     parser.add_argument("--resume", type=Path)
-    parser.add_argument("--phase", type=int, default=6)
-    parser.add_argument("--exp", type=int, default=18)
     parser.add_argument("--target-size", default="5cm")
-    parser.add_argument("--core-variable", default="milestone-contact")
+    parser.add_argument(
+        "--run-label",
+        "--core-variable",
+        dest="run_label",
+        default="baseline",
+        help="Unique human-readable HPO label used in W&B and log names.",
+    )
     parser.add_argument("--session-start")
     parser.add_argument("--wandb", dest="wandb", action="store_true", default=True)
     parser.add_argument("--no-wandb", dest="wandb", action="store_false")
@@ -325,15 +335,34 @@ def validate_checkpoint_contract(checkpoint, args, compare_training_config=False
     if compare_training_config:
         saved_config = checkpoint.get("config", {})
         contract_keys = (
+            "seed",
+            "rollouts",
             "max_steps",
+            "actor_lr",
+            "conditioner_lr",
+            "critic_lr",
+            "gamma",
+            "gae_lambda",
+            "clip_eps",
+            "value_clip",
+            "target_kl",
+            "bc_coef",
+            "ppo_epochs",
+            "critic_epochs",
+            "batch_size",
+            "critic_batch_size",
             "required_dwell",
             "ft_denoising_steps",
+            "gamma_denoising",
             "min_sampling_std",
             "min_logprob_std",
             "randn_clip_value",
+            "eval_every",
             "eval_episodes",
             "eval_seed_offset",
             "eval_with_exploration",
+            "early_stop_success_rate",
+            "disable_early_stop",
             "enhanced_text_prompt",
         )
         mismatches = [
@@ -377,8 +406,8 @@ def atomic_torch_save(payload, path):
 
 def save_weight_event(args, run_dir, dppo_policy, payload, tag, global_copy):
     """Save trainer state and the complete frozen-base/actor-ft policy."""
-    stem = f"phase{args.phase}_exp{args.exp}_{tag}"
-    policy_stem = f"dppo_policy_Phase{args.phase}_Exp{args.exp}_{tag}"
+    stem = f"dppo_{tag}"
+    policy_stem = f"dppo_policy_{tag}"
     policy_bundle = {
         "format_version": payload["format_version"],
         "actor_structure": payload["actor_structure"],
@@ -1024,12 +1053,36 @@ def checkpoint_payload(
     }
 
 
-def main():
-    args = parse_args()
+def validate_args(args):
+    if args.epochs <= 0:
+        raise ValueError("--epochs must be positive")
     if args.rollouts != 16:
-        raise ValueError("Phase 6 experiments use exactly 16 rollouts per epoch")
+        raise ValueError("Canonical DPPO uses exactly 16 rollouts per epoch")
     if args.checkpoint_every != 5:
-        raise ValueError("Phase 6 experiments checkpoint exactly every 5 epochs")
+        raise ValueError("Canonical DPPO checkpoints exactly every 5 epochs")
+    if args.seed < 0:
+        raise ValueError("--seed must be non-negative")
+    learning_rates = (args.actor_lr, args.conditioner_lr, args.critic_lr)
+    if any(value <= 0.0 for value in learning_rates):
+        raise ValueError("all learning rates must be positive")
+    if not 0.0 < args.gamma <= 1.0:
+        raise ValueError("--gamma must be in (0, 1]")
+    if not 0.0 <= args.gae_lambda <= 1.0:
+        raise ValueError("--gae-lambda must be in [0, 1]")
+    if not 0.0 < args.clip_eps <= 1.0:
+        raise ValueError("--clip-eps must be in (0, 1]")
+    if args.value_clip <= 0.0 or args.target_kl <= 0.0:
+        raise ValueError("--value-clip and --target-kl must be positive")
+    if args.bc_coef < 0.0:
+        raise ValueError("--bc-coef must be non-negative")
+    if args.ppo_epochs <= 0 or args.critic_epochs <= 0:
+        raise ValueError("PPO and critic epochs must be positive")
+    if args.batch_size <= 0 or args.critic_batch_size <= 0:
+        raise ValueError("actor and critic batch sizes must be positive")
+    if not 1 <= args.ft_denoising_steps <= 100:
+        raise ValueError("--ft-denoising-steps must be in [1, 100]")
+    if not 0.0 < args.gamma_denoising <= 1.0:
+        raise ValueError("--gamma-denoising must be in (0, 1]")
     if args.min_sampling_std <= 0.0:
         raise ValueError("--min-sampling-std must be positive")
     if args.min_logprob_std <= 0.0:
@@ -1046,6 +1099,13 @@ def main():
         raise ValueError("--eval-seed-offset must be non-negative")
     if not 0.0 < args.early_stop_success_rate <= 1.0:
         raise ValueError("--early-stop-success-rate must be in (0, 1]")
+    if not args.run_label.strip():
+        raise ValueError("--run-label must not be empty")
+
+
+def main():
+    args = parse_args()
+    validate_args(args)
     seed_everything(args.seed)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     run_dir, session_timestamp = make_run_dir(args)
@@ -1054,7 +1114,7 @@ def main():
         for key, value in vars(args).items()
     }
     json_dump(run_dir / "config.json", serializable_config)
-    print(f"[run] Phase {args.phase} Exp {args.exp} session: {run_dir}")
+    print(f"[run] DPPO label={args.run_label} session: {run_dir}")
 
     with (SKILL_DIR / "dataset_stats.json").open("r", encoding="utf-8") as handle:
         stats = json.load(handle)
@@ -1095,17 +1155,19 @@ def main():
         critic_optimizer.load_state_dict(checkpoint["critic_optimizer"])
         start_epoch = int(checkpoint["epoch"]) + 1
         resumed_evaluation = checkpoint.get("evaluation")
+        if start_epoch >= args.epochs:
+            raise ValueError(
+                "--epochs is the total target epoch and must exceed the "
+                f"resumed epoch ({start_epoch})"
+            )
 
     wandb_run = None
     if args.wandb:
         import wandb
 
         wandb_run = wandb.init(
-            project=f"OpenVLA_RL_Finetuning_Phase{args.phase}",
-            name=(
-                f"phase{args.phase}-exp{args.exp}-{args.target_size}-"
-                f"{args.core_variable}-{session_timestamp}"
-            ),
+            project="OpenVLA_RL_Finetuning_DPPO",
+            name=f"dppo-{args.target_size}-{args.run_label}-{session_timestamp}",
             config=serializable_config,
             dir=str(run_dir),
         )
@@ -1172,7 +1234,8 @@ def main():
                 f"{best_evaluation['milestones/6_success_rate']:.1%}: best saved"
             )
         initial_target_reached = (
-            latest_evaluation["milestones/6_success_rate"]
+            not args.disable_early_stop
+            and latest_evaluation["milestones/6_success_rate"]
             >= args.early_stop_success_rate
         )
         if initial_target_reached:
@@ -1210,17 +1273,6 @@ def main():
     last_epoch = None
 
     for epoch in range(start_epoch, args.epochs):
-        # [신규 로직] 18번 실험(Exp18)에 한하여 에포크 구간별 동적 BC 가중치 적용
-        if args.exp == 18:
-            if epoch < 30:
-                args.bc_coef = 0.30
-            elif epoch < 60:
-                args.bc_coef = 0.20
-            elif epoch < 90:
-                args.bc_coef = 0.10
-            else:
-                args.bc_coef = 0.0
-
         print(f"\n--- Epoch {epoch + 1}/{args.epochs} ---")
         dppo_policy.eval()
         conditioner.eval()
@@ -1361,9 +1413,9 @@ def main():
                     args,
                     run_dir,
                     dppo_policy,
-                best_payload,
-                "best",
-                global_copy=not args.eval_with_exploration,
+                    best_payload,
+                    "best",
+                    global_copy=not args.eval_with_exploration,
                 )
                 print(
                     "[checkpoint] fixed-eval success="
@@ -1391,14 +1443,18 @@ def main():
                 run_dir,
                 dppo_policy,
                 payload,
-                f"ep{epoch + 1}",
+                f"epoch_{epoch + 1:04d}",
                 global_copy=False,
             )
 
         fixed_success_rate = (
             latest_evaluation["milestones/6_success_rate"] if should_eval else 0.0
         )
-        if should_eval and fixed_success_rate >= args.early_stop_success_rate:
+        if (
+            should_eval
+            and not args.disable_early_stop
+            and fixed_success_rate >= args.early_stop_success_rate
+        ):
             save_weight_event(
                 args,
                 run_dir,

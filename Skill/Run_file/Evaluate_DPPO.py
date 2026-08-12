@@ -1,4 +1,4 @@
-"""Fixed-seed evaluation for corrected DPPO checkpoints."""
+"""Fixed-seed evaluation for canonical DPPO checkpoints."""
 
 import argparse
 import json
@@ -15,7 +15,7 @@ TRAIN_DIR = SKILL_DIR / "Train"
 if str(TRAIN_DIR) not in sys.path:
     sys.path.insert(0, str(TRAIN_DIR))
 
-from Train_DPPO_Corrected import (  # noqa: E402
+from Train_DPPO import (  # noqa: E402
     DEFAULT_EVAL_SEED_OFFSET,
     EVALUATION_PROTOCOL,
     REWARD_MODE,
