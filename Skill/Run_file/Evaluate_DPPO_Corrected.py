@@ -15,7 +15,15 @@ TRAIN_DIR = SKILL_DIR / "Train"
 if str(TRAIN_DIR) not in sys.path:
     sys.path.insert(0, str(TRAIN_DIR))
 
-from Train_DPPO_Corrected import evaluate_policy, load_models  # noqa: E402
+from Train_DPPO_Corrected import (  # noqa: E402
+    DEFAULT_EVAL_SEED_OFFSET,
+    EVALUATION_PROTOCOL,
+    REWARD_MODE,
+    STATE_SCHEMA,
+    evaluate_policy,
+    load_models,
+    validate_checkpoint_contract,
+)
 from action_head import DPPOFineTuningPolicy  # noqa: E402
 from dppo_env import PolicyConditioner  # noqa: E402
 
@@ -24,7 +32,9 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--episodes", type=int, default=100)
-    parser.add_argument("--seed-offset", type=int, default=3_000_000)
+    parser.add_argument(
+        "--seed-offset", type=int, default=DEFAULT_EVAL_SEED_OFFSET
+    )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--max-steps", type=int)
     parser.add_argument(
@@ -37,6 +47,12 @@ def parse_args():
 
 def main():
     cli = parse_args()
+    if cli.episodes <= 0:
+        raise ValueError("--episodes must be positive")
+    if cli.seed_offset < 0:
+        raise ValueError("--seed-offset must be non-negative")
+    if cli.max_steps is not None and cli.max_steps <= 0:
+        raise ValueError("--max-steps must be positive")
     device = torch.device(cli.device if torch.cuda.is_available() else "cpu")
     checkpoint = torch.load(cli.checkpoint, map_location=device, weights_only=False)
     config = dict(checkpoint.get("config", {}))
@@ -44,12 +60,15 @@ def main():
         config["max_steps"] = cli.max_steps
     config.setdefault("max_steps", 150)
     config.setdefault("gamma", 0.99)
-    config.setdefault("required_dwell", 10)
+    config.setdefault("required_dwell", 1)
     config.setdefault("min_sampling_std", 0.05)
     config.setdefault("min_logprob_std", 0.10)
     config.setdefault("randn_clip_value", 3.0)
     config.setdefault("ft_denoising_steps", 10)
     config.setdefault("enhanced_text_prompt", False)
+    config.setdefault("reward_mode", REWARD_MODE)
+    config.setdefault("state_schema", STATE_SCHEMA)
+    config.setdefault("evaluation_protocol", EVALUATION_PROTOCOL)
     config["eval_with_exploration"] = cli.eval_with_exploration
     args = SimpleNamespace(**config)
 
@@ -58,10 +77,7 @@ def main():
     q01 = np.asarray(stats["q01"], dtype=np.float32)
     q99 = np.asarray(stats["q99"], dtype=np.float32)
 
-    if checkpoint.get("actor_structure") != DPPOFineTuningPolicy.STRUCTURE_NAME:
-        raise ValueError(
-            "This evaluator requires a v6 frozen-base/actor-ft DPPO checkpoint."
-        )
+    validate_checkpoint_contract(checkpoint, args)
     checkpoint_ft_steps = int(checkpoint["ft_denoising_steps"])
     if checkpoint_ft_steps != int(config["ft_denoising_steps"]):
         raise ValueError("Checkpoint and config disagree on ft_denoising_steps")
@@ -87,11 +103,12 @@ def main():
         seed_offset=cli.seed_offset,
     )
     result["checkpoint"] = str(cli.checkpoint.resolve())
-    result["seed_offset"] = cli.seed_offset
-    output_dir = cli.checkpoint.resolve().parent.parent / "evaluations"
+    run_dir = Path(checkpoint.get("run_dir", cli.checkpoint.resolve().parent))
+    output_dir = run_dir / "evaluations"
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / (
-        f"manual_seed{cli.seed_offset}_n{cli.episodes}.json"
+        f"manual_{result['sampling_mode']}_seed{cli.seed_offset}_"
+        f"n{cli.episodes}.json"
     )
     temporary = output_path.with_suffix(".json.tmp")
     with temporary.open("w", encoding="utf-8") as handle:

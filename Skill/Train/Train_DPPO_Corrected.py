@@ -3,6 +3,7 @@
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import random
 import sys
@@ -31,6 +32,21 @@ from dppo_env import (  # noqa: E402
     build_prompt,
     critic_context,
     policy_context,
+)
+
+
+CHECKPOINT_FORMAT_VERSION = 7
+REWARD_MODE = "milestone_contact_v3_physical_terminal"
+STATE_SCHEMA = "milestone_contact_v2_asymmetric_critic"
+EVALUATION_PROTOCOL = "fixed_seed_v1"
+DEFAULT_EVAL_SEED_OFFSET = 3_000_000
+BEST_SCORE_KEYS = (
+    "milestones/6_success_rate",
+    "milestones/5_lower_rate",
+    "milestones/4_align_rate",
+    "milestones/3_nav_reached_goal_rate",
+    "milestones/2_lift_rate",
+    "milestones/1_grasp_rate",
 )
 
 
@@ -80,6 +96,13 @@ def parse_args():
     parser.add_argument("--randn-clip-value", type=float, default=3.0)
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument("--eval-episodes", type=int, default=32)
+    parser.add_argument(
+        "--eval-seed-offset",
+        type=int,
+        default=DEFAULT_EVAL_SEED_OFFSET,
+        help="First seed of the fixed evaluation set used at every checkpoint.",
+    )
+    parser.add_argument("--early-stop-success-rate", type=float, default=0.80)
     # [연금 조건 폐지] 정지(stable) 조건이 이미 바운스를 증명하므로, 1스텝만 만족해도 즉시 성공 인정
     parser.add_argument("--required-dwell", type=int, default=1)
     parser.add_argument("--checkpoint-every", type=int, default=5)
@@ -109,8 +132,9 @@ def parse_args():
         ),
     )
     parser.set_defaults(
-        reward_mode="milestone_contact_v2_twojaw",
-        state_schema="milestone_contact_v2_asymmetric_critic",
+        reward_mode=REWARD_MODE,
+        state_schema=STATE_SCHEMA,
+        evaluation_protocol=EVALUATION_PROTOCOL,
     )
     return parser.parse_args()
 
@@ -121,6 +145,206 @@ def seed_everything(seed):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def _rate(count, total):
+    return float(count / total) if total else 0.0
+
+
+def wilson_interval(successes, episodes, z=1.959963984540054):
+    """Return a binomial Wilson interval without relying on scipy."""
+    if episodes <= 0:
+        raise ValueError("episodes must be positive")
+    probability = successes / episodes
+    denominator = 1.0 + z**2 / episodes
+    center = (probability + z**2 / (2.0 * episodes)) / denominator
+    radius = (
+        z
+        * math.sqrt(
+            probability * (1.0 - probability) / episodes
+            + z**2 / (4.0 * episodes**2)
+        )
+        / denominator
+    )
+    return max(0.0, center - radius), min(1.0, center + radius)
+
+
+def summarize_episode_outcomes(summaries):
+    """Create comparable milestone, outcome, and diagnostic metrics."""
+    if not summaries:
+        raise ValueError("at least one episode summary is required")
+
+    episodes = len(summaries)
+    grasped = sum(bool(item["stage1_grasped"]) for item in summaries)
+    lifted = sum(bool(item["stage2_lifted"]) for item in summaries)
+    nav_goal = sum(item["navigation_bin"] >= 7 for item in summaries)
+    aligned = sum(bool(item["stage4_aligned"]) for item in summaries)
+    lowered = sum(bool(item["stage5_lowered"]) for item in summaries)
+    successes = sum(bool(item["success"]) for item in summaries)
+    failures = sum(bool(item["failed"]) for item in summaries)
+    timeouts = sum(bool(item.get("truncated", False)) for item in summaries)
+    successful_steps = [item["steps"] for item in summaries if item["success"]]
+    success_ci_low, success_ci_high = wilson_interval(successes, episodes)
+
+    return {
+        "milestones/1_grasp_rate": _rate(grasped, episodes),
+        "milestones/2_lift_rate": _rate(lifted, episodes),
+        "milestones/3_nav_reached_goal_rate": _rate(nav_goal, episodes),
+        "milestones/4_align_rate": _rate(aligned, episodes),
+        "milestones/5_lower_rate": _rate(lowered, episodes),
+        "milestones/6_success_rate": _rate(successes, episodes),
+        "conversions/2_lift_given_grasp": _rate(lifted, grasped),
+        "conversions/3_nav_given_lift": _rate(nav_goal, lifted),
+        "conversions/4_align_given_nav": _rate(aligned, nav_goal),
+        "conversions/5_lower_given_align": _rate(lowered, aligned),
+        "conversions/6_success_given_lower": _rate(successes, lowered),
+        "outcomes/success_rate": _rate(successes, episodes),
+        "outcomes/success_ci95_low": success_ci_low,
+        "outcomes/success_ci95_high": success_ci_high,
+        "outcomes/floor_failure_rate": _rate(failures, episodes),
+        "outcomes/timeout_rate": _rate(timeouts, episodes),
+        "diagnostics/physical_contact_rate": float(
+            np.mean([item.get("contact", False) for item in summaries])
+        ),
+        "diagnostics/physical_lift_rate": float(
+            np.mean([item.get("lift", False) for item in summaries])
+        ),
+        "diagnostics/physical_carry_rate": float(
+            np.mean([item.get("carry", False) for item in summaries])
+        ),
+        "diagnostics/plate_contact_rate": float(
+            np.mean([item.get("plate_contact", False) for item in summaries])
+        ),
+        "diagnostics/action_saturation_fraction": float(
+            np.mean(
+                [item.get("action_saturation_fraction", 0.0) for item in summaries]
+            )
+        ),
+        "metrics/mean_navigation_bin": float(
+            np.mean([item["navigation_bin"] for item in summaries])
+        ),
+        "metrics/mean_placement_dwell": float(
+            np.mean([item["placement_dwell"] for item in summaries])
+        ),
+        "metrics/average_reward": float(
+            np.mean([item["reward"] for item in summaries])
+        ),
+        "metrics/mean_steps": float(np.mean([item["steps"] for item in summaries])),
+        "metrics/mean_success_steps": (
+            float(np.mean(successful_steps)) if successful_steps else 0.0
+        ),
+        "counts/successes": int(successes),
+        "counts/floor_failures": int(failures),
+        "counts/timeouts": int(timeouts),
+    }
+
+
+def evaluation_score(evaluation):
+    """Rank checkpoints by final success, then later-to-earlier milestones."""
+    primary = tuple(float(evaluation[key]) for key in BEST_SCORE_KEYS)
+    return primary + (
+        -float(evaluation["outcomes/floor_failure_rate"]),
+        float(evaluation["metrics/average_reward"]),
+    )
+
+
+def compact_evaluation(evaluation):
+    if evaluation is None:
+        return None
+    return {key: value for key, value in evaluation.items() if key != "details"}
+
+
+def global_best_metadata(payload):
+    return {
+        "format_version": payload["format_version"],
+        "reward_mode": payload["reward_mode"],
+        "state_schema": payload["state_schema"],
+        "evaluation_protocol": payload["evaluation_protocol"],
+        "best_score_keys": list(payload["best_score_keys"]),
+        "evaluation": payload["evaluation"],
+        "run_dir": payload["run_dir"],
+    }
+
+
+def should_replace_global_best(candidate, incumbent):
+    """Compare compatible global-best metadata without loading model tensors."""
+    contract_keys = (
+        "format_version",
+        "reward_mode",
+        "state_schema",
+        "evaluation_protocol",
+        "best_score_keys",
+    )
+    if incumbent is None or any(
+        incumbent.get(key) != candidate.get(key) for key in contract_keys
+    ):
+        return True
+    incumbent_evaluation = incumbent.get("evaluation")
+    candidate_evaluation = candidate.get("evaluation")
+    if incumbent_evaluation is None or candidate_evaluation is None:
+        return True
+    evaluation_contract_keys = (
+        "seed_offset",
+        "episodes",
+        "max_steps",
+        "required_dwell",
+        "sampling_mode",
+    )
+    if any(
+        incumbent_evaluation.get(key) != candidate_evaluation.get(key)
+        for key in evaluation_contract_keys
+    ):
+        return False
+    return evaluation_score(candidate_evaluation) > evaluation_score(
+        incumbent_evaluation
+    )
+
+
+def validate_checkpoint_contract(checkpoint, args, compare_training_config=False):
+    """Reject checkpoints produced by an incompatible DPPO/reward protocol."""
+    if int(checkpoint.get("format_version", -1)) != CHECKPOINT_FORMAT_VERSION:
+        raise ValueError(
+            f"Checkpoint format must be v{CHECKPOINT_FORMAT_VERSION}; old reward "
+            "or sampler checkpoints cannot be mixed with this trainer."
+        )
+    if checkpoint.get("actor_structure") != DPPOFineTuningPolicy.STRUCTURE_NAME:
+        raise ValueError("Checkpoint does not use the frozen-base/actor-ft split")
+    if int(checkpoint.get("ft_denoising_steps", -1)) != int(
+        args.ft_denoising_steps
+    ):
+        raise ValueError("Checkpoint and runtime disagree on ft_denoising_steps")
+    if checkpoint.get("reward_mode") != args.reward_mode:
+        raise ValueError("Checkpoint uses a different reward contract")
+    if checkpoint.get("state_schema") != args.state_schema:
+        raise ValueError("Checkpoint uses a different observation schema")
+    if checkpoint.get("evaluation_protocol") != args.evaluation_protocol:
+        raise ValueError("Checkpoint uses a different fixed-seed evaluation protocol")
+    if tuple(checkpoint.get("best_score_keys", ())) != BEST_SCORE_KEYS:
+        raise ValueError("Checkpoint uses a different best-model selection rule")
+
+    if compare_training_config:
+        saved_config = checkpoint.get("config", {})
+        contract_keys = (
+            "max_steps",
+            "required_dwell",
+            "ft_denoising_steps",
+            "min_sampling_std",
+            "min_logprob_std",
+            "randn_clip_value",
+            "eval_episodes",
+            "eval_seed_offset",
+            "eval_with_exploration",
+            "enhanced_text_prompt",
+        )
+        mismatches = [
+            key
+            for key in contract_keys
+            if key not in saved_config or saved_config[key] != getattr(args, key)
+        ]
+        if mismatches:
+            raise ValueError(
+                "Resume configuration differs for: " + ", ".join(mismatches)
+            )
 
 
 def make_run_dir(args):
@@ -162,13 +386,41 @@ def save_weight_event(args, run_dir, dppo_policy, payload, tag, global_copy):
         "dppo_policy": dppo_policy.state_dict(),
         "conditioner": payload["conditioner"],
         "config": payload["config"],
+        "reward_mode": payload["reward_mode"],
+        "state_schema": payload["state_schema"],
+        "evaluation_protocol": payload["evaluation_protocol"],
+        "evaluation": payload["evaluation"],
+        "best_evaluation": payload["best_evaluation"],
+        "best_score_keys": payload["best_score_keys"],
+        "run_dir": payload["run_dir"],
     }
     atomic_torch_save(payload, run_dir / "checkpoints" / f"{stem}.pt")
     atomic_torch_save(policy_bundle, run_dir / f"{policy_stem}.pt")
     if global_copy:
         global_dir = SKILL_DIR / "saved_weights"
+        if tag == "best":
+            metadata_path = global_dir / f"{stem}.json"
+            incumbent = None
+            global_checkpoint = global_dir / f"{stem}.pt"
+            global_policy = global_dir / f"{policy_stem}.pt"
+            if (
+                metadata_path.exists()
+                and global_checkpoint.exists()
+                and global_policy.exists()
+            ):
+                try:
+                    with metadata_path.open("r", encoding="utf-8") as handle:
+                        incumbent = json.load(handle)
+                except (OSError, ValueError, TypeError):
+                    incumbent = None
+            candidate = global_best_metadata(payload)
+            if not should_replace_global_best(candidate, incumbent):
+                print("[checkpoint] existing global best is better; kept unchanged")
+                return
         atomic_torch_save(payload, global_dir / f"{stem}.pt")
         atomic_torch_save(policy_bundle, global_dir / f"{policy_stem}.pt")
+        if tag == "best":
+            json_dump(metadata_path, candidate)
 
 
 def load_models(device):
@@ -633,6 +885,8 @@ def evaluate_policy(
         success = False
         failed = False
         seen_contact = seen_lift = seen_carry = seen_plate = False
+        saturated_values = 0
+        total_values = 0
         for step in range(args.max_steps):
             image, qpos = env.observe()
             prompt = make_prompt(
@@ -660,6 +914,9 @@ def evaluate_policy(
                 randn_clip_value=args.randn_clip_value,
                 generator=generator,
             )
+            raw_action = sample.unclipped_action[0]
+            saturated_values += int((raw_action.abs() > 1.0).sum().item())
+            total_values += raw_action.numel()
             # Final-action clipping already happened inside the sampler before
             # x_0 was appended to the diffusion chain.
             action_norm = sample.action[0]
@@ -683,6 +940,7 @@ def evaluate_policy(
             success, failed = result.success, result.failed
             if success or failed:
                 break
+        truncated = not success and not failed
         summaries.append(
             {
                 "seed": env_seed,
@@ -690,38 +948,42 @@ def evaluate_policy(
                 "reward": total_reward,
                 "success": success,
                 "failed": failed,
+                "truncated": truncated,
+                "contact": seen_contact,
+                "lift": seen_lift,
+                "carry": seen_carry,
+                "plate_contact": seen_plate,
                 "stage1_grasped": reward_model.stage1_grasped,
                 "stage2_lifted": reward_model.stage2_lifted,
                 "navigation_bin": reward_model.highest_nav_bin,
                 "stage4_aligned": reward_model.stage4_aligned,
                 "stage5_lowered": reward_model.stage5_lowered,
                 "placement_dwell": reward_model.placement_dwell,
+                "action_saturation_fraction": saturated_values
+                / max(total_values, 1),
                 "initial_positions": env.initial_positions,
             }
         )
 
+    metrics = summarize_episode_outcomes(summaries)
     result = {
+        "evaluation_protocol": args.evaluation_protocol,
+        "seed_offset": int(seed_offset),
         "episodes": episodes,
+        "max_steps": int(args.max_steps),
+        "required_dwell": int(args.required_dwell),
         "sampling_mode": sampling_mode,
-        "successes": sum(item["success"] for item in summaries),
-        
-        # WANDB Grouping: 'milestones/' prefix puts them on the same panel or group
-        "milestones/1_grasp_rate": float(np.mean([item["stage1_grasped"] for item in summaries])),
-        "milestones/2_lift_rate": float(np.mean([item["stage2_lifted"] for item in summaries])),
-        "milestones/3_nav_reached_goal_rate": float(np.mean([item["navigation_bin"] >= 7 for item in summaries])),
-        "milestones/4_align_rate": float(np.mean([item["stage4_aligned"] for item in summaries])),
-        "milestones/5_lower_rate": float(np.mean([item["stage5_lowered"] for item in summaries])),
-        "milestones/6_success_rate": float(np.mean([item["success"] for item in summaries])),
-        
-        "metrics/mean_navigation_bin": float(np.mean([item["navigation_bin"] for item in summaries])),
-        "metrics/mean_placement_dwell": float(np.mean([item["placement_dwell"] for item in summaries])),
-        "metrics/average_reward": float(np.mean([item["reward"] for item in summaries])),
-        "metrics/failure_rate": float(np.mean([item["failed"] for item in summaries])),
+        "successes": metrics["counts/successes"],
+        "failures": metrics["counts/floor_failures"],
+        "timeouts": metrics["counts/timeouts"],
+        **metrics,
         "details": summaries,
     }
     print(
         f"[eval mode={sampling_mode}] success={result['successes']}/{episodes} "
         f"({result['milestones/6_success_rate']:.1%}) "
+        f"floor/timeout={result['outcomes/floor_failure_rate']:.1%}/"
+        f"{result['outcomes/timeout_rate']:.1%} "
         f"grasp/lift/align/lower="
         f"{result['milestones/1_grasp_rate']:.1%}/{result['milestones/2_lift_rate']:.1%}/"
         f"{result['milestones/4_align_rate']:.1%}/{result['milestones/5_lower_rate']:.1%}"
@@ -739,9 +1001,10 @@ def checkpoint_payload(
     critic_optimizer,
     evaluation,
     run_dir,
+    best_evaluation=None,
 ):
     return {
-        "format_version": 6,
+        "format_version": CHECKPOINT_FORMAT_VERSION,
         "epoch": epoch,
         "actor_structure": DPPOFineTuningPolicy.STRUCTURE_NAME,
         "ft_denoising_steps": dppo_policy.ft_denoising_steps,
@@ -750,10 +1013,13 @@ def checkpoint_payload(
         "critic": critic.state_dict(),
         "actor_optimizer": actor_optimizer.state_dict(),
         "critic_optimizer": critic_optimizer.state_dict(),
-        "evaluation": evaluation,
+        "evaluation": compact_evaluation(evaluation),
+        "best_evaluation": compact_evaluation(best_evaluation),
         "config": vars(args),
         "reward_mode": args.reward_mode,
         "state_schema": args.state_schema,
+        "evaluation_protocol": args.evaluation_protocol,
+        "best_score_keys": BEST_SCORE_KEYS,
         "run_dir": str(run_dir),
     }
 
@@ -770,6 +1036,16 @@ def main():
         raise ValueError("--min-logprob-std must be positive")
     if args.randn_clip_value <= 0.0:
         raise ValueError("--randn-clip-value must be positive")
+    if args.max_steps <= 0:
+        raise ValueError("--max-steps must be positive")
+    if args.required_dwell < 1:
+        raise ValueError("--required-dwell must be at least 1")
+    if args.eval_every <= 0 or args.eval_episodes <= 0:
+        raise ValueError("--eval-every and --eval-episodes must be positive")
+    if args.eval_seed_offset < 0:
+        raise ValueError("--eval-seed-offset must be non-negative")
+    if not 0.0 < args.early_stop_success_rate <= 1.0:
+        raise ValueError("--early-stop-success-rate must be in (0, 1]")
     seed_everything(args.seed)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     run_dir, session_timestamp = make_run_dir(args)
@@ -804,34 +1080,21 @@ def main():
     )
 
     start_epoch = 0
+    resumed_evaluation = None
     if args.resume:
         checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
-        if checkpoint.get("actor_structure") != DPPOFineTuningPolicy.STRUCTURE_NAME:
-            raise ValueError(
-                "Refusing to resume a pre-v6 checkpoint without a frozen-base/"
-                "actor-ft split. Start this canonical DPPO structure from BC."
-            )
-        if int(checkpoint.get("ft_denoising_steps", -1)) != args.ft_denoising_steps:
-            raise ValueError(
-                "Refusing to resume with a different number of fine-tuned "
-                "denoising steps."
-            )
-        if checkpoint.get("reward_mode") != args.reward_mode:
-            raise ValueError(
-                "Refusing to resume a checkpoint trained with a different "
-                "reward/observation scheme. Start from the BC checkpoint."
-            )
-        if checkpoint.get("state_schema") != args.state_schema:
-            raise ValueError(
-                "Refusing to resume a checkpoint with a different critic "
-                "observation schema. Start from the BC checkpoint."
-            )
+        validate_checkpoint_contract(
+            checkpoint,
+            args,
+            compare_training_config=True,
+        )
         dppo_policy.load_state_dict(checkpoint["dppo_policy"])
         conditioner.load_state_dict(checkpoint["conditioner"])
         critic.load_state_dict(checkpoint["critic"])
         actor_optimizer.load_state_dict(checkpoint["actor_optimizer"])
         critic_optimizer.load_state_dict(checkpoint["critic_optimizer"])
         start_epoch = int(checkpoint["epoch"]) + 1
+        resumed_evaluation = checkpoint.get("evaluation")
 
     wandb_run = None
     if args.wandb:
@@ -847,8 +1110,12 @@ def main():
             dir=str(run_dir),
         )
 
-    best_peak_reward = -float("inf")
-    latest_evaluation = None
+    # A resumed launch owns a new session directory. Re-evaluate the loaded
+    # weights so every session-local best score always has matching local
+    # tensors; the shared global-best index preserves cross-session history.
+    best_evaluation = None
+    latest_evaluation = resumed_evaluation
+    initial_target_reached = False
     if not args.skip_initial_eval:
         latest_evaluation = evaluate_policy(
             args,
@@ -860,10 +1127,85 @@ def main():
             q99,
             device,
             episodes=args.eval_episodes,
-            seed_offset=1_000_000,
+            seed_offset=args.eval_seed_offset,
         )
-        latest_evaluation["epoch"] = 0
-        json_dump(run_dir / "evaluations" / "epoch_0000.json", latest_evaluation)
+        latest_evaluation["epoch"] = start_epoch
+        json_dump(
+            run_dir / "evaluations" / f"epoch_{start_epoch:04d}.json",
+            latest_evaluation,
+        )
+        if wandb_run is not None:
+            wandb_run.log(
+                {
+                    f"eval/{key}": value
+                    for key, value in latest_evaluation.items()
+                    if isinstance(value, (int, float))
+                },
+                step=start_epoch,
+            )
+        if best_evaluation is None or evaluation_score(
+            latest_evaluation
+        ) > evaluation_score(best_evaluation):
+            best_evaluation = compact_evaluation(latest_evaluation)
+            initial_payload = checkpoint_payload(
+                args,
+                start_epoch - 1,
+                dppo_policy,
+                conditioner,
+                critic,
+                actor_optimizer,
+                critic_optimizer,
+                latest_evaluation,
+                run_dir,
+                best_evaluation=best_evaluation,
+            )
+            save_weight_event(
+                args,
+                run_dir,
+                dppo_policy,
+                initial_payload,
+                "best",
+                global_copy=not args.eval_with_exploration,
+            )
+            print(
+                "[checkpoint] fixed-eval success="
+                f"{best_evaluation['milestones/6_success_rate']:.1%}: best saved"
+            )
+        initial_target_reached = (
+            latest_evaluation["milestones/6_success_rate"]
+            >= args.early_stop_success_rate
+        )
+        if initial_target_reached:
+            initial_payload = checkpoint_payload(
+                args,
+                start_epoch - 1,
+                dppo_policy,
+                conditioner,
+                critic,
+                actor_optimizer,
+                critic_optimizer,
+                latest_evaluation,
+                run_dir,
+                best_evaluation=best_evaluation,
+            )
+            save_weight_event(
+                args,
+                run_dir,
+                dppo_policy,
+                initial_payload,
+                "early_success",
+                global_copy=True,
+            )
+            print(
+                "[early stop] initial fixed-eval success "
+                f"{latest_evaluation['milestones/6_success_rate']:.1%} >= "
+                f"{args.early_stop_success_rate:.1%}"
+            )
+    if initial_target_reached:
+        if wandb_run is not None:
+            wandb_run.finish()
+        print(f"[finished] target already reached; run preserved at {run_dir}")
+        return
     completed_normally = True
     last_epoch = None
 
@@ -911,6 +1253,7 @@ def main():
             device,
         )
 
+        train_outcome_metrics = summarize_episode_outcomes(episode_summaries)
         train_metrics = {
             "epoch": epoch + 1,
             "train_success_rate": float(
@@ -961,29 +1304,14 @@ def main():
             "train_bc_coef": float(args.bc_coef),
             "critic_loss": critic_loss,
             **actor_metrics,
+            **{
+                f"train/{key}": value
+                for key, value in train_outcome_metrics.items()
+            },
         }
         append_jsonl(run_dir / "metrics.jsonl", train_metrics)
         if wandb_run is not None:
             wandb_run.log(train_metrics, step=epoch + 1)
-
-        payload = checkpoint_payload(
-            args,
-            epoch,
-            dppo_policy,
-            conditioner,
-            critic,
-            actor_optimizer,
-            critic_optimizer,
-            latest_evaluation,
-            run_dir,
-        )
-        # Convention 1: best is the highest epoch-level accumulated reward.
-        if train_metrics["train_average_reward"] > best_peak_reward:
-            best_peak_reward = train_metrics["train_average_reward"]
-            save_weight_event(
-                args, run_dir, dppo_policy, payload, "best", global_copy=True
-            )
-            print(f"[checkpoint] peak reward={best_peak_reward:.3f}: best saved")
 
         should_eval = (epoch + 1) % args.eval_every == 0 or epoch == args.epochs - 1
         if should_eval:
@@ -997,7 +1325,7 @@ def main():
                 q99,
                 device,
                 episodes=args.eval_episodes,
-                seed_offset=1_000_000,
+                seed_offset=args.eval_seed_offset,
             )
             latest_evaluation["epoch"] = epoch + 1
             json_dump(
@@ -1013,6 +1341,35 @@ def main():
                     },
                     step=epoch + 1,
                 )
+            if best_evaluation is None or evaluation_score(
+                latest_evaluation
+            ) > evaluation_score(best_evaluation):
+                best_evaluation = compact_evaluation(latest_evaluation)
+                best_payload = checkpoint_payload(
+                    args,
+                    epoch,
+                    dppo_policy,
+                    conditioner,
+                    critic,
+                    actor_optimizer,
+                    critic_optimizer,
+                    latest_evaluation,
+                    run_dir,
+                    best_evaluation=best_evaluation,
+                )
+                save_weight_event(
+                    args,
+                    run_dir,
+                    dppo_policy,
+                best_payload,
+                "best",
+                global_copy=not args.eval_with_exploration,
+                )
+                print(
+                    "[checkpoint] fixed-eval success="
+                    f"{best_evaluation['milestones/6_success_rate']:.1%}: "
+                    "best saved"
+                )
 
         payload = checkpoint_payload(
             args,
@@ -1024,6 +1381,7 @@ def main():
             critic_optimizer,
             latest_evaluation,
             run_dir,
+            best_evaluation=best_evaluation,
         )
         # Convention 3: every fifth epoch is preserved in the unique session
         # folder only, so the global directory remains a latest/best index.
@@ -1037,9 +1395,10 @@ def main():
                 global_copy=False,
             )
 
-        success_count = sum(item["success"] for item in episode_summaries)
-        early_stop_count = 12
-        if success_count >= early_stop_count:
+        fixed_success_rate = (
+            latest_evaluation["milestones/6_success_rate"] if should_eval else 0.0
+        )
+        if should_eval and fixed_success_rate >= args.early_stop_success_rate:
             save_weight_event(
                 args,
                 run_dir,
@@ -1049,8 +1408,8 @@ def main():
                 global_copy=True,
             )
             print(
-                f"[early stop] epoch {epoch + 1}: {success_count}/"
-                f"{args.rollouts} successes (>= {early_stop_count})"
+                f"[early stop] epoch {epoch + 1}: fixed-eval success "
+                f"{fixed_success_rate:.1%} >= {args.early_stop_success_rate:.1%}"
             )
             completed_normally = False
             last_epoch = epoch
@@ -1068,6 +1427,7 @@ def main():
             critic_optimizer,
             latest_evaluation,
             run_dir,
+            best_evaluation=best_evaluation,
         )
         save_weight_event(
             args, run_dir, dppo_policy, final_payload, "final", global_copy=True

@@ -15,9 +15,9 @@ policy is unchanged while PPO can learn the missing state information.
 Following the official DPPO actor split, the frozen BC action head handles the
 early reverse-diffusion transitions and a trainable copy (`actor_ft`) handles
 only the final `--ft-denoising-steps` transitions. The residual conditioner is
-also applied only to that trainable branch. Checkpoint format v6 stores both
-actors plus the conditioner; older checkpoints without this split cannot be
-resumed by the corrected trainer.
+also applied only to that trainable branch. Checkpoint format v7 stores both
+actors plus the conditioner; any pre-v7 or otherwise incompatible checkpoint
+is rejected by the corrected trainer.
 The reward's current stage, navigation bin, and stable-placement dwell are
 visible to the policy and critic. The critic additionally receives
 training-only simulator geometry/contact measurements (asymmetric critic); the
@@ -31,9 +31,19 @@ resumed under this scheme.
 Each launch uses a `saved_weights/{session-start}/` unique session directory.
 `best` and normal-completion `final` weights are dual-saved both there and in
 `saved_weights/`; every fifth-epoch checkpoint stays in the session directory.
-Best is updated only on a new epoch peak average reward. An epoch with at
-least 12 successes out of the default 16 rollouts saves `early_success` and
-stops. `final` is written only after all configured epochs finish normally.
+Best is selected only after fixed-seed evaluation: final success rate is the
+primary key, followed by lower/align/navigation/lift/grasp rates and then
+floor-failure rate and reward as tie breakers. A fixed evaluation success rate
+of at least 80% saves `early_success` and stops. `final` is written only after
+all configured epochs finish normally. Reward, observation, fixed-seed
+protocol, and best-selection metadata are validated before resume or manual
+evaluation, so incompatible checkpoints are rejected.
+The session-local best is always preserved; the shared `saved_weights/` best
+index is overwritten only when a compatible candidate has a higher fixed-seed
+score. A resumed launch starts a new session-local baseline by evaluating the
+loaded tensors again, while the shared best index keeps the best compatible
+score across sessions. Exploration-noise ablations never overwrite that shared
+canonical best.
 
 ## Train
 
@@ -62,12 +72,15 @@ The final normalized action is clipped to `[-1, 1]` inside the last denoising
 transition before it is stored in the PPO chain. Therefore the action sent to
 the environment is exactly the action used for the old/new likelihood ratio;
 the unclipped value is retained only for saturation diagnostics.
-Evaluation uses the native DDPM schedule by default: random initial noise,
+Automatic evaluation uses the same 32 fixed seeds beginning at 3,000,000 every
+five epochs. It uses the native DDPM schedule by default: random initial noise,
 native posterior noise for `t>0`, and zero transition noise at `t=0`. Add
 `--eval-with-exploration` only to reproduce the elevated training-noise
-ablation. The 75% early-stop trigger is the storage convention; the 80%
-project target must still be judged with the separate 100-episode fixed-seed
-evaluation below.
+ablation. W&B logs each milestone, conditional stage-to-stage conversion,
+success/floor-failure/timeout outcomes, the 95% success-rate interval, physical
+contact diagnostics, and action saturation separately under `train/` and
+`eval/`. The automatic 32-episode result is a training-time screen; the 80%
+project target is finally judged by the 100-episode fixed-seed evaluation below.
 
 ## Evaluate a checkpoint
 
@@ -77,4 +90,8 @@ evaluation below.
   saved_weights/<session-start>/checkpoints/phase6_exp18_best.pt --episodes 100
 ```
 
-The manual evaluation JSON is written to that run's `evaluations/` directory.
+The manual evaluation defaults to seeds 3,000,000--3,000,099, so its first 32
+episodes exactly contain the automatic evaluation set. It also reads the saved
+step limit, dwell, sampler, prompt, and model structure from the checkpoint.
+The JSON is written to that run's `evaluations/` directory with the sampling
+mode in its filename.
